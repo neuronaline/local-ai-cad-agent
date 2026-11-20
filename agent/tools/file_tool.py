@@ -69,10 +69,11 @@ class OpenScadPreflight:
         "teardrop",
         "onion",
     )
-    # 3D minkowski() plus the BOSL2 wrappers built on it (round3d() stacks three offset3d() calls).
-    MINKOWSKI_PATTERN = re.compile(r"\b(minkowski|offset3d|minkowski_difference|round3d)\s*\(")
+    # Unconditional 3D minkowski wrappers in BOSL2 (round3d stacks three offset3d calls)
+    # reliably freeze CGAL; bare minkowski() may be 2D and is handled as a warning.
+    MINKOWSKI_3D_WRAPPER_PATTERN = re.compile(r"\b(offset3d|minkowski_difference|round3d)\s*\(")
+    MINKOWSKI_PATTERN = re.compile(r"\b(minkowski)\s*\(")
     _BOSL2_IMPORT_PATTERN = re.compile(r"\b(include|use)\s*<\s*BOSL2/([^>]+)>")
-    _UPPER_ASSIGN_PATTERN = re.compile(r"^[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=(?!=)", re.MULTILINE)
 
     def __init__(self) -> None:
         self.warnings: list[str] = []
@@ -120,7 +121,6 @@ class OpenScadPreflight:
             self.blocked_errors.append(
                 f"Unsafe or invalid OpenSCAD syntax: Python keyword '{kw}' found at line {line_num}. {impact}"
             )
-            return
 
         # 2. Check for unsafe file inclusions / path traversal & BOSL2 include rules
         inc_matches = re.findall(r"(?:include|use)\s*<([^>]+)>", clean_code)
@@ -131,7 +131,6 @@ class OpenScadPreflight:
                     f"Unsafe include/use path blocked: '{inc_path}'. "
                     "Path must be relative and cannot escape the project directory."
                 )
-                return
 
         for kind, line_num, detail in self.check_bosl2_imports(clean_code):
             if kind == "use":
@@ -139,60 +138,68 @@ class OpenScadPreflight:
                     f"Invalid BOSL2 import at line {line_num}: 'use <BOSL2/{detail}>' strips global "
                     f"constants (TOP, BOTTOM, CENTER) and causes assertion failures. Use 'include <BOSL2/{detail}>'."
                 )
-                return
-            if kind == "reserved":
+            elif kind == "reserved":
                 self.blocked_errors.append(
                     f"Reserved BOSL2 constant '{detail}' reassigned at line {line_num}. "
                     f"Overwriting '{detail}' corrupts BOSL2 direction vectors or internal math. "
                     f"{self.reserved_constant_fix(detail)}"
                 )
-                return
-            self.warnings.append(
-                f"PRE-FLIGHT WARNING: 'include <BOSL2/{detail}>' at line {line_num} used without "
-                "'include <BOSL2/std.scad>'. Always include <BOSL2/std.scad> first."
-            )
+            else:
+                self.warnings.append(
+                    f"PRE-FLIGHT WARNING: 'include <BOSL2/{detail}>' at line {line_num} used without "
+                    "'include <BOSL2/std.scad>'. Always include <BOSL2/std.scad> first."
+                )
 
         # 3. Check balanced delimiters
         delimiter_err = self.check_delimiters(code)
         if delimiter_err:
             _err_code, err_msg, _lineno = delimiter_err
             self.blocked_errors.append(err_msg)
-            return
 
-        # 4. Block minkowski(), BOSL2 3D minkowski wrappers, and extreme facet/slice counts
+        # 4. Block 3D minkowski wrappers, warn on bare minkowski(), block extreme facet/slice counts
+        wrapper_match = self.MINKOWSKI_3D_WRAPPER_PATTERN.search(clean_code)
+        if wrapper_match:
+            fn_name = wrapper_match.group(1)
+            line_num = clean_code[: wrapper_match.start()].count("\n") + 1
+            self.blocked_errors.append(
+                f"Unsafe 3D minkowski wrapper: {fn_name}() at line {line_num} freezes CGAL. "
+                "Use 2D offset() / offset_sweep() or cuboid()/cyl() rounding instead."
+            )
+
         minkowski_match = self.MINKOWSKI_PATTERN.search(clean_code)
         if minkowski_match:
             fn_name = minkowski_match.group(1)
             line_num = clean_code[: minkowski_match.start()].count("\n") + 1
-            self.blocked_errors.append(
-                f"Unsafe CSG operation: {fn_name}() at line {line_num} causes severe OpenSCAD "
-                "CSG lockups and timeouts. Use 2D offset() / offset_sweep() or cuboid()/cyl() rounding instead."
+            self.warnings.append(
+                f"PRE-FLIGHT WARNING: {fn_name}() at line {line_num} can be slow in 3D CSG; "
+                "prefer 2D offset(), hull(), or BOSL2 cuboid()/cyl()/offset_sweep() rounding."
             )
-            return
 
         for fn_m in re.finditer(r"\$fn\s*=\s*([0-9]+)", clean_code):
             fn_val = int(fn_m.group(1))
             line_num = clean_code[: fn_m.start()].count("\n") + 1
-            if fn_val > 256:
+            if fn_val > 512:
                 self.blocked_errors.append(
                     f"Excessive facet resolution: $fn = {fn_val} at line {line_num} exceeds the "
-                    "maximum safe limit (256) and will stall OpenSCAD compilation. Use $fn <= 64 (or <= 36 for threads)."
+                    "maximum safe limit (512) and will stall OpenSCAD compilation."
                 )
-                return
-            if fn_val > 128:
+            elif fn_val > 256:
                 self.warnings.append(
-                    f"PRE-FLIGHT WARNING: $fn = {fn_val} (> 128) at line {line_num} causes slow rendering. Prefer $fn <= 64."
+                    f"PRE-FLIGHT WARNING: $fn = {fn_val} (> 256) at line {line_num} may cause slow rendering."
                 )
 
         for sl_m in re.finditer(r"\bslices\s*=\s*([0-9]+)", clean_code):
             sl_val = int(sl_m.group(1))
-            if sl_val > 180:
-                line_num = clean_code[: sl_m.start()].count("\n") + 1
+            line_num = clean_code[: sl_m.start()].count("\n") + 1
+            if sl_val > 500:
                 self.blocked_errors.append(
                     f"Excessive extrusion slices: slices = {sl_val} at line {line_num} exceeds the "
-                    "maximum safe limit (180) and will stall OpenSCAD compilation. Use slices <= turns * 18."
+                    "maximum safe limit (500) and will stall OpenSCAD compilation."
                 )
-                return
+            elif sl_val > 300:
+                self.warnings.append(
+                    f"PRE-FLIGHT WARNING: slices = {sl_val} (> 300) at line {line_num} may cause slow rendering."
+                )
 
         # 5. Block 3D primitives directly inside 2D extrusions
         extrusion_errors = self.check_extrusion_children(clean_code)
@@ -202,19 +209,8 @@ class OpenScadPreflight:
                 f"Invalid OpenSCAD CSG: 3D primitive '{prim_name}()' used inside {ext_name}() at line {line_num}. "
                 f"{ext_name}() only accepts 2D shapes (circle, square, polygon) as children."
             )
-            return
 
-        # 6. Check for UPPER_CASE parameter definition (excluding EPS constants)
-        has_params = bool(
-            re.search(r"^[ \t]*(?!EPS\b|EPSILON\b)[A-Z][A-Z0-9_]*[ \t]*=", clean_code, re.MULTILINE)
-        )
-        if not has_params:
-            self.warnings.append(
-                "PRE-FLIGHT WARNING: No UPPER_CASE parameters declared at top of model.scad. "
-                "Define numeric parameters at top (e.g. WIDTH = 50;)."
-            )
-
-        # 7. Check radian conversion in OpenSCAD degree-based trig functions
+        # 6. Check radian conversion in OpenSCAD degree-based trig functions
         for line_num, trig_fn in self.check_radian_trig(clean_code):
             self.warnings.append(
                 f"PRE-FLIGHT WARNING: Degree-to-radian conversion in trig function at line {line_num} ('{trig_fn}()'). "
@@ -234,12 +230,64 @@ class OpenScadPreflight:
             results.append((line_num, m.group(1)))
         return results
 
+    @staticmethod
+    def _iter_top_level_upper_assignments(clean_code: str) -> list[tuple[int, str]]:
+        """Return ``(line_num, name)`` for top-level UPPER_CASE variable assignments.
+
+        Tracks delimiter nesting so multiline named call arguments
+        (``foo(\\n    TOP = 5\\n);``) and module-scoped local variables are ignored.
+        """
+        stripped = re.sub(
+            r"\b(?:include|use)\s*<[^>]+>",
+            lambda m: "\n" * m.group(0).count("\n"),
+            clean_code,
+        )
+        results: list[tuple[int, str]] = []
+        p_d = 0
+        k_d = 0
+        b_d = 0
+        stmt_ready = True
+        i = 0
+        n = len(stripped)
+        while i < n:
+            ch = stripped[i]
+            if ch == "(":
+                p_d += 1
+                stmt_ready = False
+            elif ch == ")":
+                p_d = max(0, p_d - 1)
+            elif ch == "[":
+                k_d += 1
+                stmt_ready = False
+            elif ch == "]":
+                k_d = max(0, k_d - 1)
+            elif ch == "{":
+                b_d += 1
+                stmt_ready = False
+            elif ch == "}":
+                b_d = max(0, b_d - 1)
+                if b_d == 0 and p_d == 0 and k_d == 0:
+                    stmt_ready = True
+            elif ch == ";":
+                if b_d == 0 and p_d == 0 and k_d == 0:
+                    stmt_ready = True
+            elif not ch.isspace():
+                if b_d == 0 and p_d == 0 and k_d == 0 and stmt_ready:
+                    m = re.match(r"([A-Z][A-Z0-9_]*)[ \t]*=(?!=)", stripped[i:])
+                    if m:
+                        line_num = stripped[:i].count("\n") + 1
+                        results.append((line_num, m.group(1)))
+                        i += m.end() - 1
+                stmt_ready = False
+            i += 1
+        return results
+
     @classmethod
     def check_bosl2_imports(cls, clean_code: str) -> list[tuple[str, int, str]]:
         """Return (kind, line_num, detail) BOSL2 import problems, most severe kinds first.
 
         Kinds: ``use`` (detail: sub-library imported with ``use``), ``reserved``
-        (detail: BOSL2 constant reassigned while BOSL2 is included), and
+        (detail: BOSL2 constant reassigned at top level while BOSL2 is included), and
         ``missing_std`` (detail: first sub-library included without ``std.scad``).
         """
         uses: list[tuple[str, int, str]] = []
@@ -254,9 +302,9 @@ class OpenScadPreflight:
         if not includes:
             return uses
         reserved = [
-            ("reserved", clean_code[: m.start()].count("\n") + 1, m.group(1))
-            for m in cls._UPPER_ASSIGN_PATTERN.finditer(clean_code)
-            if m.group(1) in cls.BOSL2_RESERVED_CONSTANTS
+            ("reserved", line_num, name)
+            for line_num, name in cls._iter_top_level_upper_assignments(clean_code)
+            if name in cls.BOSL2_RESERVED_CONSTANTS
         ]
         missing_std = (
             [("missing_std", *includes[0])]
@@ -487,7 +535,7 @@ class FileTool:
         preflight = OpenScadPreflight()
         preflight.validate(code)
         if preflight.blocked_errors:
-            raise OpenScadPreflightError(preflight.blocked_errors[0])
+            raise OpenScadPreflightError("\n".join(preflight.blocked_errors))
         return preflight.warnings
 
     def read_file(
@@ -724,7 +772,7 @@ class FileTool:
                     msg = str(err)
                     if not prefix and msg and msg[0].islower():
                         msg = msg[0].upper() + msg[1:]
-                    raise ValueError(f"{prefix}{msg}") from None
+                    raise type(err)(f"{prefix}{msg}") from None
                 resolved.append(((start, end), old_match, replacement))
             # Reject any pair of edits whose resolved byte ranges overlap.
             ordered = sorted(resolved, key=lambda entry: entry[0][0])

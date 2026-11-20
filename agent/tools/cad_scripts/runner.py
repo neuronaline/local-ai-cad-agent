@@ -317,9 +317,8 @@ def _analyze_connected_components(
     for c in raw_components:
         # A component is a trapped internal cavity if it has negative signed volume
         # (inward normals) AND is geometrically enclosed within a positive solid shell.
-        # If the entire mesh has inverted normals, raw_volume < 0 across all solids,
-        # so these must be treated as solid components (handled by INVERTED_NORMALS).
-        if c["raw_volume"] < -0.1 and positive_solids:
+        # Ignore microscopic CSG voids (<1.0 mm³).
+        if c["raw_volume"] < -1.0 and positive_solids:
             is_enclosed = any(
                 p["min_x"] <= c["min_x"] and c["max_x"] <= p["max_x"]
                 and p["min_y"] <= c["min_y"] and c["max_y"] <= p["max_y"]
@@ -606,7 +605,11 @@ def _analyze_overhang_and_floating_features(
                             sq.append(nb)
                 pts = vertices[sub]
                 sub_min_z = float(np.min(pts[:, 2]))
-                if sub_min_z <= c_min_z + 0.40 or len(sub) < 3:
+                if sub_min_z <= c_min_z + 1.0 or len(sub) < 8:
+                    continue
+                sub_dx = float(np.max(pts[:, 0]) - np.min(pts[:, 0]))
+                sub_dy = float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+                if max(sub_dx, sub_dy) < 4.0:
                     continue
                 bottom_verts = [u for u in sub if z[u] <= sub_min_z + 0.20]
                 b_tris: set[int] = set()
@@ -659,7 +662,7 @@ def _analyze_overhang_and_floating_features(
 
         p_arr = np.asarray(patch_tris, dtype=np.int64)
         p_area = float(np.sum(tri_areas[p_arr]))
-        if p_area < 15.0:
+        if p_area < 50.0:
             continue
 
         p_verts = vertices[np.unique(non_deg_triangles[p_arr])]
@@ -750,9 +753,9 @@ def _analyze_overhang_and_floating_features(
             "upward_loops": upward_loops,
         }
 
-        if is_horizontal_ceiling and loop_count >= 2 and upward_loops >= 1 and span_xy >= 5.0:
+        if is_horizontal_ceiling and loop_count >= 2 and upward_loops >= 1 and span_xy >= 10.0:
             perforated_ceilings.append(patch_info)
-        elif p_area >= 25.0 and (span_xy >= 2.5 or upward_loops >= 1):
+        elif p_area >= 80.0 and span_xy >= 8.0:
             severe_overhang_patches.append(patch_info)
 
     unsupported_floating_features.sort(
@@ -785,8 +788,9 @@ def _measure_min_local_wall_thickness(
     safe_norms = np.where(norms > 1e-12, norms, 1.0)
     unit_n = tri_cross / safe_norms[:, None]
 
-    # Keep walls within ~51 deg of vertical (|nz| <= 0.78)
-    wall_mask = np.abs(unit_n[:, 2]) <= 0.78
+    # Keep vertical/near-vertical walls (~20 deg from vertical, |nz| <= 0.35)
+    # so 45-deg chamfers, bevels, threads, and tapered edges do not trigger false thin-wall readings.
+    wall_mask = np.abs(unit_n[:, 2]) <= 0.35
     if not np.any(wall_mask):
         return None, None
 
@@ -893,7 +897,7 @@ def _measure_min_local_wall_thickness(
         t = (rx * vy - ry * vx) / safe_det
         u = (rx * dy - ry * dx) / safe_det
 
-        valid_hit = (~parallel) & (t > 0.03) & (u >= -1e-4) & (u <= 1.0001)
+        valid_hit = (~parallel) & (t > 0.05) & (u >= -1e-4) & (u <= 1.0001)
         t_masked = np.where(valid_hit, t, np.inf)
         min_idx = np.argmin(t_masked, axis=1)
         min_t = t_masked[np.arange(len(q_idx)), min_idx]
@@ -925,7 +929,7 @@ def _measure_min_local_wall_thickness(
             near_mask = (np.abs(opp_t - t_cand) <= 0.15) & (
                 np.linalg.norm(opp_mid - opp_mid[k], axis=1) <= 8.0
             )
-            if float(np.sum(opp_len[near_mask])) >= 3.0:
+            if float(np.sum(opp_len[near_mask])) >= 5.0:
                 t_rounded = round(t_cand, 3)
                 if best_min_t is None or t_rounded < best_min_t:
                     best_min_t = t_rounded
@@ -1125,8 +1129,9 @@ def mesh_metrics(vertices: np.ndarray, triangles: np.ndarray) -> dict[str, Any]:
     )
 
     needs_support = bool(
-        overhang_area_45 >= 15.0
-        or overhang_ratio >= 0.03
+        overhang_area_60 >= 100.0
+        or overhang_area_45 >= 150.0
+        or overhang_ratio >= 0.08
         or bool(unsupported_floating_features)
         or bool(perforated_ceilings)
     )

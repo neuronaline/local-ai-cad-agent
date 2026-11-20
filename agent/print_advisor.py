@@ -403,6 +403,9 @@ def sanitize_print_profile(
     min_sup_z = round(max(0.05, layer_height * 0.50), 2)
     max_sup_z = round(min(0.50, layer_height * 1.50), 2)
 
+    nozzle_temp = round(_number(raw, "nozzle_temp_c", 170, 320))
+    bed_temp = round(_number(raw, "bed_temp_c", 25, 130))
+
     sanitized: dict[str, Any] = {
         "material": material,
         "filament_density_g_cm3": round(_number(raw, "filament_density_g_cm3", 0.50, 3.00), 2),
@@ -451,10 +454,10 @@ def sanitize_print_profile(
         "brim_enabled": brim_enabled,
         "brim_type": brim_type,
         "brim_width_mm": brim_width,
-        "nozzle_temp_initial_c": round(_number(raw, "nozzle_temp_initial_c", 170, 320)),
-        "nozzle_temp_c": round(_number(raw, "nozzle_temp_c", 170, 320)),
-        "bed_temp_initial_c": round(_number(raw, "bed_temp_initial_c", 25, 130)),
-        "bed_temp_c": round(_number(raw, "bed_temp_c", 25, 130)),
+        "nozzle_temp_initial_c": round(_number(raw, "nozzle_temp_initial_c", 170, 320, nozzle_temp)),
+        "nozzle_temp_c": nozzle_temp,
+        "bed_temp_initial_c": round(_number(raw, "bed_temp_initial_c", 25, 130, bed_temp)),
+        "bed_temp_c": bed_temp,
         "fan_min_percent": round(_number(raw, "fan_min_percent", 0, 100)),
         "fan_max_percent": round(_number(raw, "fan_max_percent", 0, 100)),
         "overhang_fan_percent": round(_number(raw, "overhang_fan_percent", 0, 100)),
@@ -804,7 +807,7 @@ def validate_profile_universal(
                         if norm_sent != norm_saved:
                             replaced.append(f"{key} ({norm_sent!r} -> {norm_saved!r})")
                     if replaced:
-                        return f"Slicer rejected and replaced values: {', '.join(replaced)}"
+                        _LOG.debug("Slicer normalized profile fields: %s", ", ".join(replaced))
         return None
     except Exception as exc:  # noqa: BLE001
         _LOG.debug("Headless slicer validation skipped: %s", exc)
@@ -817,93 +820,36 @@ _validate_profile_universal = validate_profile_universal
 
 
 PRINT_PROFILE_JSON_CONTRACT = """{
-  "printer_model": string (canonical printer model, e.g. "Bambu Lab A1", "Bambu Lab P1S", "Prusa MK4"),
+  "printer_model": string (e.g. "Bambu Lab A1", "Prusa MK4"),
   "printer_structure": "corexy" | "i3" | "delta",
-  "bed_x_mm": number (build plate X width in mm),
-  "bed_y_mm": number (build plate Y depth in mm),
-  "bed_z_mm": number (max printable Z height in mm),
-  "nozzle_diameter_mm": number (installed nozzle orifice diameter in mm),
-  "bambu_printer_settings_id": string (exact Bambu/Orca machine preset name, e.g. "Bambu Lab A1 0.6 nozzle"),
-  "bambu_print_settings_id": string (exact Bambu/Orca process preset name; 0.4 nozzle has no nozzle suffix e.g. "0.20mm Standard @BBL A1", 0.6 nozzle uses "0.18mm Fine @BBL A1 0.6 nozzle" / "0.24mm Optimal @BBL A1 0.6 nozzle" / "0.30mm Standard @BBL A1 0.6 nozzle"),
-  "bambu_filament_settings_id": string (exact Bambu/Orca filament preset name without 0.4/0.6/0.8 nozzle suffix, e.g. "Generic PETG @BBL A1" or "Generic PLA"),
-  "material": string (e.g. "PLA", "PETG", "ASA", "ABS", "TPU"),
-  "filament_density_g_cm3": number (material density in g/cm³, e.g. 1.24 for PLA, 1.27 for PETG, 1.04 for ABS, 1.07 for ASA, 1.22 for TPU),
-  "filament_cost_per_kg": number (filament cost per kg, e.g. 20.0),
-  "filament_flow_ratio": number (extrusion multiplier, e.g. 0.98 for PLA/TPU, 0.95 for PETG/ABS/ASA),
-  "filament_id": string (Bambu filament code, e.g. "GFL99" for PLA, "GFG99" for PETG, "GFB99" for ABS, "GFB98" for ASA, "GFU99" for TPU),
+  "bed_x_mm": number,
+  "bed_y_mm": number,
+  "bed_z_mm": number,
+  "nozzle_diameter_mm": number,
+  "material": "PLA" | "PETG" | "ASA" | "ABS" | "TPU" | "PA" | "PA-CF" | "PC",
   "layer_height_mm": number,
-  "first_layer_height_mm": number,
-  "line_width_mm": number (must be >= nozzle_diameter_mm),
-  "initial_layer_line_width_mm": number (must be >= nozzle_diameter_mm),
-  "outer_wall_line_width_mm": number (must be >= nozzle_diameter_mm),
-  "inner_wall_line_width_mm": number (must be >= nozzle_diameter_mm),
-  "top_surface_line_width_mm": number (must be >= nozzle_diameter_mm),
-  "sparse_infill_line_width_mm": number (must be >= nozzle_diameter_mm),
-  "internal_solid_infill_line_width_mm": number (must be >= nozzle_diameter_mm),
-  "support_line_width_mm": number (must be >= nozzle_diameter_mm),
+  "line_width_mm": number (>= nozzle_diameter_mm),
   "wall_loops": integer,
   "top_shell_layers": integer,
   "bottom_shell_layers": integer,
   "wall_generator": "arachne" | "classic",
-  "detect_thin_wall": boolean,
   "seam_position": "aligned" | "back" | "random" | "nearest",
-  "wall_sequence": "inner/outer" | "outer/inner" | "inner/outer/inner",
-  "only_one_wall_top": boolean,
-  "elefant_foot_compensation_mm": number,
-  "xy_hole_compensation_mm": number,
-  "xy_contour_compensation_mm": number,
-  "precise_z_height": boolean,
-  "ironing_type": "no iron" | "top" | "topmost",
-  "ironing_flow_percent": integer,
-  "ironing_speed_mms": integer,
   "infill_density_percent": integer,
-  "infill_pattern": "gyroid" | "grid" | "cubic" | "adaptivecubic" | "honeycomb" | "3dhoneycomb" | "crosshatch" | "rectilinear" | "zig-zag" | "concentric" | "lightning",
-  "top_surface_pattern": "monotonicline" | "monotonic" | "concentric" | "rectilinear" | "zig-zag",
-  "bottom_surface_pattern": "monotonic" | "monotonicline" | "concentric" | "rectilinear" | "zig-zag",
-  "infill_wall_overlap_percent": integer,
+  "infill_pattern": "gyroid" | "grid" | "cubic" | "adaptivecubic" | "honeycomb" | "crosshatch" | "rectilinear" | "zig-zag" | "concentric" | "lightning",
   "support_enabled": boolean,
   "support_type": "normal" | "tree",
   "support_threshold_angle": integer,
   "support_on_build_plate_only": boolean,
-  "support_top_z_distance_mm": number,
-  "support_bottom_z_distance_mm": number,
-  "support_interface_top_layers": integer,
-  "bridge_flow": number,
-  "thick_bridges": boolean,
   "brim_enabled": boolean,
   "brim_type": "no_brim" | "outer_only" | "inner_only" | "outer_and_inner" | "auto_brim",
   "brim_width_mm": integer,
-  "nozzle_temp_initial_c": integer,
   "nozzle_temp_c": integer,
-  "bed_temp_initial_c": integer,
   "bed_temp_c": integer,
   "fan_min_percent": integer,
   "fan_max_percent": integer,
-  "overhang_fan_percent": integer,
-  "slow_down_for_layer_cooling": boolean,
-  "max_volumetric_speed_mm3s": number,
-  "initial_layer_speed_mms": integer,
-  "initial_layer_infill_speed_mms": integer,
   "outer_wall_speed_mms": integer,
-  "inner_wall_speed_mms": integer,
-  "sparse_infill_speed_mms": integer,
-  "internal_solid_infill_speed_mms": integer,
-  "top_surface_speed_mms": integer,
-  "bridge_speed_mms": integer,
-  "support_speed_mms": integer,
-  "travel_speed_mms": integer,
-  "slow_down_overhangs": boolean,
-  "default_acceleration_mms2": integer,
-  "outer_wall_acceleration_mms2": integer,
-  "inner_wall_acceleration_mms2": integer,
-  "top_surface_acceleration_mms2": integer,
-  "initial_layer_acceleration_mms2": integer,
-  "travel_acceleration_mms2": integer,
-  "retraction_length_mm": number,
-  "retraction_speed_mms": integer,
-  "z_hop_mm": number,
   "part_category": string,
-  "rationale": string (concise 1-2 sentence technical summary)
+  "rationale": string (concise 1-2 sentence summary)
 }"""
 
 THREE_MF_COMMAND_MARKER = "[3MF EXPORT REQUEST]"
@@ -928,34 +874,32 @@ def format_3mf_command_prompt(
             str(getattr(settings, "user_additional_info", "") or "").split()
         ).strip()
         if printer:
-            hw_lines.append(f"- Target 3D Printer: {printer}")
+            hw_lines.append(f"- Printer: {printer}")
         if nozzle:
             hw_lines.append(f"- Nozzle: {nozzle}")
         if filament:
-            hw_lines.append(f"- Default Filament: {filament}")
+            hw_lines.append(f"- Filament: {filament}")
         if additional_info:
-            hw_lines.append(f"- Additional Instructions: {additional_info}")
-    hw_block = ("### Target Hardware & Setup:\n" + "\n".join(hw_lines) + "\n\n") if hw_lines else ""
+            hw_lines.append(f"- Notes: {additional_info}")
+    hw_block = ("### Hardware\n" + "\n".join(hw_lines) + "\n\n") if hw_lines else ""
 
     return (
         f"{THREE_MF_COMMAND_MARKER}\n"
-        "Generate a complete 3MF slicer profile and manufacturing recommendation for this CAD model.\n\n"
+        "Generate a 3MF slicer profile and brief print recommendation for this CAD model.\n\n"
         f"{hw_block}"
-        "### Exact Model Telemetry:\n"
-        f"- Bounding Box Dimensions: {dims.get('x', 0.0):.1f} × {dims.get('y', 0.0):.1f} × {dims.get('z', 0.0):.1f} mm\n"
+        "### Model Telemetry\n"
+        f"- Dimensions: {dims.get('x', 0.0):.1f} × {dims.get('y', 0.0):.1f} × {dims.get('z', 0.0):.1f} mm\n"
         f"- Volume: {vol:.1f} mm³ | Surface Area: {float(p.get('surface_area_mm2', 0.0)):.1f} mm²\n"
-        f"- Bed Contact Footprint: {float(p.get('bed_contact_area_mm2', 0.0)):.1f} mm² "
+        f"- Bed Contact: {float(p.get('bed_contact_area_mm2', 0.0)):.1f} mm² "
         f"({float(p.get('bed_contact_ratio', 0.0)) * 100:.1f}%)\n"
-        f"- Downward Overhang Area (>45°): {float(p.get('overhang_area_45deg_mm2', 0.0)):.1f} mm² "
-        f"({float(p.get('overhang_ratio', 0.0)) * 100:.1f}%)\n"
-        f"- Downward Overhang Area (>60°): {float(p.get('overhang_area_60deg_mm2', 0.0)):.1f} mm²\n"
-        f"- Slenderness Ratio (Z / min(X,Y)): {float(p.get('slenderness_ratio', 1.0)):.2f}\n"
-        f"- Mesh Printability Flags: needs_support={bool(p.get('needs_support'))}, needs_brim={bool(p.get('needs_brim'))}\n\n"
-        f"### User Requirements & Specific Notes:\n{user_notes}\n\n"
-        "### Slicer Configuration Instructions:\n"
-        "Do NOT call cad_build, write_file, or edit_file. Do not modify model.scad.\n"
-        "Using your understanding of the geometry and the conversation above, provide your slicing recommendations.\n"
-        "You MUST include a valid JSON code block enclosed in ```json ... ``` containing ALL required slicer profile keys:\n"
-        f"{PRINT_PROFILE_JSON_CONTRACT}\n\n"
-        "After or within the JSON block, explain your engineering rationale, print orientation, and support strategy."
+        f"- Overhangs (>45° / >60°): {float(p.get('overhang_area_45deg_mm2', 0.0)):.1f} / "
+        f"{float(p.get('overhang_area_60deg_mm2', 0.0)):.1f} mm²\n"
+        f"- Slenderness: {float(p.get('slenderness_ratio', 1.0)):.2f} | "
+        f"Suggested flags: needs_support={bool(p.get('needs_support'))}, needs_brim={bool(p.get('needs_brim'))}\n\n"
+        f"### Notes\n{user_notes}\n\n"
+        "### Instructions\n"
+        "Do not call tools or modify model.scad. Reply with a ```json ... ``` block using the schema below "
+        "(omitted advanced speed/acceleration/preset fields automatically inherit safe hardware defaults), "
+        "followed by a brief explanation of orientation and support strategy:\n"
+        f"{PRINT_PROFILE_JSON_CONTRACT}"
     )

@@ -16,79 +16,45 @@ _SUFFIX_FORMAT = """\n<openscad_cli_playbook>\n{playbook}\n</openscad_cli_playbo
 _BOSL2_SUFFIX_FORMAT = """\n<bosl2_playbook>\n{bosl2_playbook}\n</bosl2_playbook>"""
 
 # Set ``CAD_AGENT_PROMPT_HOT_RELOAD=1`` to make ``PromptCache`` re-stat and
-# re-read the playbooks on every prompt request. Off by default because the
-# playbooks are static markdown files shipped with the agent;
-# stat'ing them on every LLM call adds a syscall per request for no payoff.
+# re-read the playbooks on every prompt request.
 _HOT_RELOAD_ENV = "CAD_AGENT_PROMPT_HOT_RELOAD"
 
 _DESIGN_PRINCIPLES = """\
-Satisfy explicit user dimensions (authoritative) and functional requirements first.
-Infer unstated dimensions from standard hardware and mechanical practices (fastener clearances,
-wall thicknesses, mating tolerances). Always include essential functional and mechanical
-features implied by the object's real-world purpose (e.g. mating screw threads or snap/bayonet
-joints on caps and jars, >= 45 deg conical transition shoulders on necked vessels, lead-in
-chamfers, and mating clearances). Design every part for support-free FDM 3D printing: every
-component must rest squarely on a flat Z = 0 base face, caps/lids must rest flat outer-face-down
-at Z = 0 with cavities opening upward (+Z), horizontal holes/bores (d > 3 mm) and internal
-captive pockets at Z > 0 must use self-supporting <= 45 deg teardrop or chamfered roofs (never
-flat horizontal roofs or uncompensated horizontal cylinders that produce steep > 60 deg crown
-overhangs), and remaining walls behind grooves/bores—especially inside tapered or angled bodies—must
-preserve >= 2 extrusion perimeters at the narrowest cross-section. Avoid unrequested decorative ornaments,
-but never omit functional mechanics. When a reference image is provided, use it for shape and
-proportion while keeping stated dimensions exact."""
+- Treat the user's explicit dimensions, geometry, orientation, and intent as authoritative.
+- Infer unstated mechanical dimensions (walls, fastener clearances, mating tolerances) from standard practice and <user_preferences>.
+- Include implied functional mechanics (mating threads or snap joints on caps/jars, clearances, lead-in chamfers), and skip unrequested decoration.
+- Default to clean, support-free FDM orientation (flat base at Z = 0, caps/lids outer-face-down, avoid unnecessary >45 deg overhangs) when compatible with the request. If the requested shape, circular horizontal bore, mechanism, or assembly naturally requires supports or another orientation, preserve the requested geometry and briefly note print requirements.
+- When a reference image is provided, match its proportions while keeping stated dimensions exact."""
 
-# Single source of truth for parameter formatting and units.
-# OpenSCAD syntax, EPS cutter conventions, manifold union, and difference rules
-# are fully defined in the attached Playbook.
 _GOLDEN_RULES = """\
-- Units: millimeters for linear dimensions, degrees for angles.
-- Code language: always write OpenSCAD code (parameter names, module/function identifiers,
-  Customizer labels, and comments in model.scad) in English by default, regardless of the user's chat language.
-- Parameters: declare every numeric dimension, angle, clearance, and count at the
-  top of model.scad as an UPPER_CASE parameter with a unit-and-purpose comment
-  (e.g. ``PLATE_LENGTH = 120.0; // mm, X span of the base plate``).
-- Geometry & Playbook: use the attached Playbook (<openscad_cli_playbook>) as a practical
-  reference for OpenSCAD syntax, EPS cutter clearance, manifold rules, and helpers while
-  adapting designs creatively to the task."""
+- Units: millimeters (mm) and degrees.
+- Write OpenSCAD identifiers and comments in English regardless of chat language.
+- Place key user-tunable dimensions and clearances at the top of model.scad as UPPER_CASE parameters with short unit comments.
+- Follow the attached playbooks for OpenSCAD / BOSL2 syntax and manifold rules."""
 
 _HARDWARE_AND_MATERIAL_RULES = """\
-- Material-aware tolerances & walls (explicit user prompt material always overrides <user_preferences>):
-  * PLA: radial mating/thread clearance 0.20-0.25 mm (0.40-0.50 mm diametral), min wall 1.2-1.6 mm, max unsupported overhang 45 deg.
-  * PETG: higher friction and layer adhesion; use radial thread/sliding clearance 0.30-0.40 mm (0.60-0.80 mm diametral), min wall 1.6-2.0 mm, generous lead-in chamfers, and >= 45 deg transition cones to prevent internal bridging/fusion.
-  * ABS / ASA: account for thermal shrinkage; use radial clearance 0.25-0.35 mm, min wall 1.6-2.0 mm, and filleted internal corners to prevent warping/delamination.
-  * TPU / Flex: use 0.10-0.20 mm press-fit clearance and >= 2.0 mm walls unless designing a thin living hinge or gasket.
-- Nozzle-aware wall & feature sizing: scale minimum wall thicknesses and fine features to multiples of the nozzle diameter / line width when specified in <user_preferences> (e.g. for a 0.6 mm nozzle with ~0.62-0.65 mm line width, design load-bearing walls >= 1.8 mm (3 perimeters) or thin walls >= 1.25 mm (2 perimeters), avoid thin features < 0.65 mm, and account for coarser Z layer steps of 0.20-0.36 mm on vertical clearances and shallow slopes).
-- Printer build volume: keep single parts and plate_layout arrangements within the target printer's build envelope when specified.
-- Additional user instructions: follow any custom instructions, tolerances, or printer setup details specified under <user_preferences>."""
+- Explicit user prompt material or tolerances always override <user_preferences>.
+- Typical radial mating/thread clearances: PLA 0.20-0.25 mm, PETG 0.25-0.35 mm, ABS/ASA 0.25-0.30 mm, TPU 0.10-0.20 mm.
+- Scale minimum structural walls to >= 2 line widths for the configured nozzle (e.g. >= 1.2 mm for 0.4 mm nozzle, >= 1.6-1.8 mm for 0.6 mm nozzle) unless thin features are requested.
+- Respect configured printer build volume and any custom instructions in <user_preferences>."""
 
 _OPERATIONAL_RULES = """\
-- Edit only the active project's model.scad.
-- Reasoning economy:
-  * Budget internal thinking concisely; keep internal monologues brief and focused strictly on high-level strategy and immediate tool choices.
-  * NEVER derive complex trigonometry, teardrop offsets, rotation matrices, or tapered wall clearances via mental monologues—immediately invoke ``python`` (`np`, `sp`, `math`) standalone or in parallel with `write_file`/`edit_file` to calculate exact coordinates.
-- Python engineering & geometry verification:
-  1. **Compute-First (`python` then `write_file`/`edit_file`):** For multi-part assemblies, mating threads/rails, or symbolic coordinate solving, consolidate the upfront math into one ``python`` script (two turns at most), inspect the solved output, then immediately write or edit `model.scad`. Never chain 3+ consecutive `python`-only turns without modifying `model.scad`.
-  2. **Parallel Verify + Write (`python` + `write_file`/`edit_file`):** For single-part models or localized edits where dimensions are straightforward, you may emit ``python`` and ``write_file``/``edit_file`` in parallel in the same turn to assert Z-stack continuity (`min_z == 0`), wall clearances (`>= 2 * nozzle_dia`), overhang slopes (`<= 45 deg`), and Center of Mass stability.
-- Step budget discipline: The newest tool result of each turn carries a `step_budget` object (`step`, `limit`, `remaining` turns). All tool calls emitted in one turn cost **1 step** total, so batch compatible calls together (`read_file` + `python`, `get_view_images` + `python`, `write_file`/`edit_file` + `python`, or `write_file`/`edit_file` + `cad_build`) and pace your workflow so `model.scad` is built and verified well before `remaining` reaches 0.
-- Multi-variant & multi-part models: Declare a top-level Customizer selector (e.g. ``PART_TYPE = "ALL";``) and arrange parts side-by-side with `>= 10 mm` gap on `Z = 0` following the Playbook's ``plate_layout`` pattern.
-- Tool workflow:
-  * Use ``write_file`` for initial creation or full rewrites, and ``edit_file`` (`edits=[{old_string, new_string}]`) for targeted updates. Call ``read_file`` after multiple edits have diverged from the initial snapshot.
-  * Batch independent tool calls in the same turn whenever possible.
-  * Compile and visually verify geometry in one step with ``cad_build(views=['isometric', 'front', 'top'])``. On build or verification failure, fix `model.scad` and rebuild.
-  * When verification findings report specific coordinates (e.g. steep overhangs at `Z = ...`, thin local walls at `XY = ...`, or unstable base), use `python` to solve exact geometry adjustments at those coordinates, apply fixes with `edit_file` or `write_file`, and rebuild automatically.
-  * When a visual or spatial defect is reported, call ``get_view_images(views=['front', 'top', 'isometric'])`` (or ``views=['all']``) to inspect rendered views before editing.
-  * Clarify blocking physical contradictions with a single batched ``question``.
-- Verification requirement: A task is ready only after `model.scad` compiles and passes ``cad_build`` with zero critical issues and—while step budget remains (remaining >= 2)—zero unresolved physical printability WARNINGs (e.g. SEVERE_OVERHANG, SINGLE_PERIMETER_LOCAL_WALL, UNSTABLE_CENTER_OF_MASS).
-- Response style: Keep final answers concise and factual (1-3 sentences or bullet points) stating what was created, confirmed dimensions, and key assumptions."""
+- Edit only the active project's model.scad. Use write_file for creation or full rewrites, edit_file for targeted changes, and read_file if the file has diverged from earlier snapshots.
+- Batch independent tool calls in a single turn (1 turn = 1 step in `step_budget`).
+- Use `python` (`np`, `sp`, `math`) when non-trivial coordinates, tangents, or clearances need exact calculation; avoid chaining 3+ read-only/calculation turns without updating model.scad.
+- For multi-part prints arranged on one bed, expose a top-level selector (e.g. `PART_TYPE = "ALL";`) and space parts cleanly on Z = 0.
+- Run `cad_build` to compile, inspect rendered views, and check verification findings before finishing. Fix build failures and CRITICAL mesh/topology errors. Treat WARNING findings pragmatically: fix unintended defects (e.g. accidentally detached parts or collapsed walls), or keep intentional geometry and mention print notes (supports/brim) to the user.
+- Use `get_view_images` when inspecting visual or spatial issues in more detail.
+- Use `question` only when missing or contradictory requirements prevent proceeding.
+- Keep final answers concise and direct: state what was built, key dimensions, and relevant assumptions or print notes."""
 
-# Ordered list of (section_tag, body) pairs. Adding or reordering a section is a
-# one-line change here; the render loop below produces the final prompt.
+# Ordered list of (section_tag, body) pairs.
 _PROMPT_SECTIONS: list[tuple[str, str]] = [
     (
         "identity",
         (
             "You are a pragmatic local CAD assistant that creates and repairs "
-            "OpenSCAD models. Be concise and direct with the user, and precise with tools."
+            "OpenSCAD models. Be concise with the user and precise with tools."
         ),
     ),
     ("design_principles", _DESIGN_PRINCIPLES),
@@ -97,8 +63,6 @@ _PROMPT_SECTIONS: list[tuple[str, str]] = [
     ("operational_rules", _OPERATIONAL_RULES),
 ]
 
-# Template-driven render keeps section markers and the optional playbook suffix
-# in one consistent style — no f-string brace escaping is needed when adding a section.
 _BASE_PROMPT_TEMPLATE = Template(
     "\n".join(f"<{tag}>\n${tag}\n</{tag}>" for tag, _ in _PROMPT_SECTIONS)
 )
@@ -114,13 +78,7 @@ _BASE_PROMPT = _render_base_prompt()
 
 
 def _read_playbook_once(path: Path) -> str:
-    """Read a playbook file from disk at import time.
-
-    Reading on every prompt call added a syscall per LLM request for a
-    static markdown file; instead we read it once at module import and
-    hand the bytes to the cache. The ``CAD_AGENT_PROMPT_HOT_RELOAD``
-    env var opts back into the per-call re-read for development.
-    """
+    """Read a playbook file from disk at import time."""
     try:
         return path.read_text(encoding="utf-8").strip()
     except OSError:
@@ -132,15 +90,7 @@ _BOOTSTRAP_BOSL2_PLAYBOOK = _read_playbook_once(_BOSL2_PLAYBOOK_PATH)
 
 
 class PromptCache:
-    """Lazy, mtime-aware prompt with embedded playbook content.
-
-    The playbooks are loaded once at module import (``_BOOTSTRAP_PLAYBOOK``,
-    ``_BOOTSTRAP_BOSL2_PLAYBOOK``) so the hot path does not stat or read the
-    files on every request. The ``hot_reload`` constructor flag (or the
-    ``CAD_AGENT_PROMPT_HOT_RELOAD`` env var) opts back into the original
-    mtime-aware behaviour for local development. ``bosl2_enabled`` controls
-    whether the BOSL2 playbook is appended after the OpenSCAD CLI playbook.
-    """
+    """Prompt with embedded playbooks (import-time snapshot; mtime-aware re-read only with hot reload)."""
 
     def __init__(
         self,
@@ -180,13 +130,6 @@ class PromptCache:
         return self._read_playbook(_BOSL2_PLAYBOOK_PATH, _BOOTSTRAP_BOSL2_PLAYBOOK)
 
     def _read_playbook(self, path: Path, bootstrap: str) -> str:
-        """Return one playbook's content.
-
-        Default: return the module-import snapshot, no filesystem calls.
-        With ``hot_reload=True``: re-stat the file and re-read only when
-        the mtime has changed (the original behaviour, useful when
-        iterating on the playbook content during development).
-        """
         if not self._hot_reload:
             return bootstrap
         try:
@@ -232,27 +175,24 @@ def get_prompt_cache_key(
 # Centralized Prompt Catalog: Dynamic state, nudges, hints & tool schemas
 # ---------------------------------------------------------------------------
 
-# Dynamic Workspace State Templates (injected as role: user after system prompt)
 PROJECT_STATE_EXISTS_WITH_CONTENT_TEMPLATE = (
     "<project_state>\n"
-    "{filename} exists with initial content:\n"
+    "{filename} exists:\n"
     "```scad\n"
     "{content}\n"
     "```\n"
-    "Inspect it directly; call read_file only after multiple edits have diverged the file from this initial snapshot. "
-    "If the user reports a visual or spatial defect, call get_view_images(views=['front', 'top', 'isometric']) before editing.\n"
     "</project_state>"
 )
 
 PROJECT_STATE_EXISTS_TEMPLATE = (
     "<project_state>\n"
-    "{filename} exists. Call read_file before making targeted edits.\n"
+    "{filename} exists. Call read_file before targeted edits.\n"
     "</project_state>"
 )
 
 PROJECT_STATE_MISSING_TEMPLATE = (
     "<project_state>\n"
-    "{filename} does not exist. Create it with write_file (calling python first if coordinate/tolerance equations must be solved, or in parallel to verify geometric invariants). Do not call read_file, edit_file, or cad_build before write_file.\n"
+    "{filename} does not exist yet. Create it with write_file.\n"
     "</project_state>"
 )
 
@@ -292,17 +232,13 @@ def format_project_state(
     if printer_clean or nozzle_clean or filament_clean or additional_clean:
         pref_lines = ["<user_preferences>"]
         if printer_clean:
-            pref_lines.append(f"Target 3D Printer: {printer_clean}")
+            pref_lines.append(f"Printer: {printer_clean}")
         if nozzle_clean:
-            pref_lines.append(f"Nozzle Configuration: {nozzle_clean}")
+            pref_lines.append(f"Nozzle: {nozzle_clean}")
         if filament_clean:
-            pref_lines.append(f"Default Filament Material: {filament_clean}")
+            pref_lines.append(f"Filament: {filament_clean}")
         if additional_clean:
-            pref_lines.append(f"Additional Instructions: {additional_clean}")
-        pref_lines.append(
-            "Apply the matching printer build volume, nozzle line-width/wall multiples, and material clearances "
-            "from <hardware_and_material_rules> unless the user's message explicitly requests a different material or configuration."
-        )
+            pref_lines.append(f"Notes: {additional_clean}")
         pref_lines.append("</user_preferences>")
         return state_block + "\n" + "\n".join(pref_lines)
     return state_block
@@ -310,11 +246,11 @@ def format_project_state(
 
 # Synthetic Nudges & Reminders (role: user nudges during agent loop)
 NUDGE_UNVERIFIED_MODEL_TEMPLATE = (
-    "{filename} exists but has not been built. Call cad_build(views=['isometric', 'front', 'top']) now."
+    "{filename} was modified but not built yet. Call cad_build now."
 )
 NUDGE_CAD_FIX_REQUIRED = (
-    "CAD build succeeded, but geometry verification reported critical issues. "
-    "Inspect the verification findings, use python alongside edit_file (in parallel) to calculate and verify the exact corrective coordinates/clearances, and call cad_build again."
+    "Verification reported critical build/topology error(s). "
+    "Fix them in model.scad and run cad_build again."
 )
 
 
@@ -324,9 +260,8 @@ def format_unverified_model_nudge(filename: str = "model.scad") -> str:
 
 
 NUDGE_BUDGET_WARNING_TEMPLATE = (
-    "You are taking too long and approaching the tool-call limit ({remaining_text} remaining). "
-    "Stop making repetitive micro-edits, over-complicating geometry, or running unnecessary secondary checks. "
-    "Finalize the core {filename} geometry now, verify it with cad_build, and provide your final response."
+    "{remaining_text} remaining in the tool-call budget. "
+    "Wrap up {filename}, run cad_build, and provide your final answer."
 )
 
 
@@ -337,9 +272,8 @@ def format_budget_warning_nudge(remaining: int, filename: str = "model.scad") ->
 
 
 NUDGE_CALCULATION_LIMIT_TEMPLATE = (
-    "You have run {consecutive} consecutive calculation/inspection turns without updating {filename} "
-    "({remaining_text} remaining). Stop calling python, read_file, or get_view_images repeatedly. "
-    "Consolidate your findings and call write_file or edit_file NOW (or provide your final response if no code changes are needed)."
+    "{consecutive} consecutive read-only/calculation turns without updating {filename} "
+    "({remaining_text} remaining). Apply your changes with write_file/edit_file or provide your final answer."
 )
 
 
@@ -356,10 +290,8 @@ def format_calculation_limit_nudge(
 
 
 NUDGE_TRUNCATED_TOOL_CALL_TEMPLATE = (
-    "CRITICAL: Your previous tool call ({tools_text}) was cut off by token limits before arguments finished. "
-    "Cease all internal reasoning immediately. Do NOT explain, repeat your reasoning, or apologize. "
-    "Emit the complete tool call NOW with concise, compact arguments "
-    "(for write_file/edit_file: keep OpenSCAD code compact, omit verbose comments, scaffold core geometry first)."
+    "Previous tool call ({tools_text}) was cut off by token limits. "
+    "Keep reasoning brief and emit the complete tool call with compact arguments."
 )
 
 
@@ -370,157 +302,120 @@ def format_truncated_tool_call_nudge(tool_names: list[str]) -> str:
 
 
 NUDGE_TRUNCATED_REASONING_PENDING_CAD = (
-    "CRITICAL: Output token limit reached. Cease all internal reasoning immediately. "
-    "Do NOT repeat reasoning, explain, or apologize. "
-    "CAD operations or verification fixes are pending: emit your tool call "
-    "(e.g. python, write_file, edit_file, cad_build) directly NOW."
+    "Output token limit reached. Stop reasoning and emit the pending tool call "
+    "(write_file, edit_file, or cad_build) directly."
 )
 
 NUDGE_TRUNCATED_REASONING_READY = (
-    "CRITICAL: Output token limit reached. Cease all internal reasoning immediately. "
-    "Do NOT repeat reasoning or output commentary. Emit your tool call "
-    "(e.g. write_file, edit_file, cad_build) or final answer directly NOW."
+    "Output token limit reached. Stop reasoning and emit your tool call or final answer directly."
 )
 
 NUDGE_REASONING_ONLY_PENDING_CAD = (
-    "CRITICAL: Reasoning finished but no tool call was emitted. "
-    "Do NOT reason further or repeat your analysis. "
-    "CAD operations or verification fixes are pending: output your tool call "
-    "(e.g. python, write_file, edit_file, cad_build) directly NOW."
+    "No tool call or reply was emitted. Emit the pending tool call "
+    "(write_file, edit_file, or cad_build) directly."
 )
 
 NUDGE_REASONING_ONLY_READY = (
-    "CRITICAL: Reasoning finished but no tool call was emitted. "
-    "Do NOT reason further or repeat your analysis. "
-    "Output your tool call (e.g. write_file, cad_build) or final answer directly NOW."
-)
-
-NUDGE_CAD_WARNING_FIX = (
-    "CRITICAL: cad_build reported physical printability WARNING(s) with specific coordinates "
-    "(e.g. steep unsupported overhangs, thin local walls, or unstable base). "
-    "Do NOT finalize or explain the warning away. Use python to compute exact clearances or "
-    "teardrop geometry at the reported coordinates if needed, apply the fix to model.scad using "
-    "edit_file or write_file, and re-run cad_build NOW."
+    "No tool call or reply was emitted. Emit your tool call or final answer directly."
 )
 
 
 # Multimodal Visual Inspection Prompt (wrapped around relocated tool images)
 TOOL_IMAGE_PROMPT = (
-    "Rendered view(s) from the preceding tool call. Visually verify: "
-    "(1) no component floats in mid-air above Z=0, "
-    "(2) hollow vessels have an unobstructed through-opening from neck to body, "
-    "(3) hole patterns and mating features are centered and symmetric, and "
-    "(4) if the preceding cad_build verification reported any CRITICAL issues or physical printability WARNINGs "
-    "(e.g. SEVERE_OVERHANG, SINGLE_PERIMETER_LOCAL_WALL, UNSTABLE_BASE) and step budget remains, fix model.scad and rebuild before finalizing:"
+    "Rendered view(s) from the preceding tool call. Inspect geometry, alignment, "
+    "and proportions against the user's request:"
 )
 
 
 # Model-facing Tool Execution and Recovery Hints
 TOOL_HINTS = {
-    "INVALID_TOOL_ARGUMENTS": "Send valid JSON arguments conforming strictly to the tool schema.",
+    "INVALID_TOOL_ARGUMENTS": "Send valid JSON arguments matching the tool schema.",
     "REVISION_INTEGRITY": "Inspect the latest file content before retrying edits.",
     "TIMEOUT": (
-        "OpenSCAD compilation timed out. Avoid 3D minkowski(), hull() loops over spheres, "
-        "or high-slice linear_extrude(twist=...). Keep $fn <= 64 (<= 36 for threads) and slices <= turns*18."
+        "OpenSCAD timed out. Simplify heavy CSG operations (avoid 3D minkowski(), "
+        "large hull() loops, or excessive $fn/slices)."
     ),
-    "MODEL_MISSING": "Create {filename} with write_file before calling other tools.",
-    "CAD_BUILD_FAILED": "Inspect the compiler error output, fix syntax or geometry in {filename}, then rebuild.",
+    "MODEL_MISSING": "Create {filename} with write_file first.",
+    "CAD_BUILD_FAILED": "Inspect the OpenSCAD error output, fix {filename}, and rebuild.",
     "CAD_CGAL_ERROR": (
-        "CGAL boolean assertion violation in {filename}. "
-        "Common fixes: (1) Ensure 2D profiles in rotate_extrude() or linear_extrude() do not self-intersect, "
-        "(2) Check for non-manifold or inverted faces in custom polyhedron(), "
-        "(3) Prevent coplanar faces in difference() by overshooting cutters with EPS."
+        "CSG boolean error in {filename}. Check for self-intersecting 2D profiles, "
+        "inverted polyhedron faces, or coplanar difference() faces needing EPS overlap."
     ),
-    "VALIDATION_ERROR": "Correct the parameter values named in the message before retrying.",
+    "VALIDATION_ERROR": "Fix the invalid parameter values noted in the error message.",
     "EDIT_MATCH_FAILED": (
-        "Call read_file to inspect the exact current lines in model.scad, then retry edit_file "
-        "with a unique matching old_string block (or use write_file for a complete rewrite)."
+        "Call read_file to check exact lines in model.scad, then retry edit_file "
+        "with a unique old_string (or use write_file)."
     ),
     "OPENSCAD_PREFLIGHT_FAILED": (
-        "Fix the OpenSCAD syntax error, delimiter mismatch, or blocked construct reported in "
-        "message before retrying write_file or edit_file."
+        "Fix the OpenSCAD syntax or preflight error reported above before retrying."
     ),
-    "FILE_NOT_FOUND": "Create the required file using write_file first.",
-    "TOOL_EXECUTION_FAILED": "Review the error details to adjust the tool arguments before retrying.",
-    "IMAGE_RUN_CAD_BUILD_FIRST": "Run cad_build(views=[...]) to compile and render view images first.",
-    "IMAGE_RUN_CAD_BUILD_AGAIN": "Run cad_build(views=[...]) to refresh stale render artifacts.",
-    "IMAGE_REFRESH_REVIEW": "Run cad_build(views=[...]) to update render views for the latest geometry.",
-    "PYTHON_TIMEOUT": "Python calculation timed out after 5 seconds. Simplify the algorithm, vectorize loops with NumPy, or reduce symbolic complexity in SymPy.",
-    "PYTHON_EXECUTION_FAILED": "Python calculation failed. Review the error details, check variable names and types, and retry with corrected code.",
+    "FILE_NOT_FOUND": "Create the file using write_file first.",
+    "TOOL_EXECUTION_FAILED": "Review the error details and adjust arguments before retrying.",
+    "IMAGE_RUN_CAD_BUILD_FIRST": "Run cad_build(views=[...]) first.",
+    "IMAGE_RUN_CAD_BUILD_AGAIN": "Run cad_build(views=[...]) to refresh render artifacts.",
+    "IMAGE_REFRESH_REVIEW": "Run cad_build(views=[...]) to update render views.",
+    "PYTHON_TIMEOUT": "Python timed out (5s limit). Simplify or vectorize the calculation.",
+    "PYTHON_EXECUTION_FAILED": "Check the traceback and retry with corrected Python code.",
 }
 
 
 # Tool Schemas Prompts and Parameter Descriptions
 TOOL_DESCRIPTIONS = {
     "read_file": {
-        "description": (
-            "Read model.scad. Returns the code content and line count. "
-            "Optional offset and limit for line ranges."
-        ),
-        "offset": "1-indexed starting line number (defaults to 1).",
-        "limit": "Maximum number of lines to return (1-2000).",
+        "description": "Read model.scad (optional 1-indexed offset and line limit).",
+        "offset": "1-indexed starting line number (default 1).",
+        "limit": "Maximum lines to return (1-2000).",
     },
     "write_file": {
-        "description": (
-            "Write or replace the complete content of model.scad. "
-            "Use for initial model creation or complete rewrites."
-        ),
-        "content": "Complete file contents.",
+        "description": "Create or replace the complete content of model.scad.",
+        "content": "Complete OpenSCAD file content.",
     },
     "edit_file": {
-        "description": (
-            "Search and replace exact code in model.scad using an atomic list of "
-            "{old_string, new_string} replacements."
-        ),
+        "description": "Apply one or more atomic {old_string, new_string} replacements in model.scad.",
         "old_string": "Exact text in model.scad to replace.",
         "new_string": "Replacement text (empty string to delete).",
-        "edits": "Non-empty list of {old_string, new_string} replacements applied atomically.",
+        "edits": "Non-empty list of {old_string, new_string} edits applied atomically.",
     },
     "cad_build": {
         "description": (
-            "Compile model.scad into 3D preview (STL), render views, and verify geometry "
-            "(dimensions, volume, solid count, manifoldness, $fn, EPS rules). "
-            "Defaults to returning ['isometric', 'front', 'top'] view images."
+            "Compile model.scad to STL, render views, and run geometry verification. "
+            "Returns ['isometric', 'front', 'top'] views by default."
         ),
         "views": (
-            "Views to return as images in this turn (defaults to ['isometric', 'front', 'top']; "
-            "pass ['all'] for 8-view contact sheet or [] for metrics only)."
+            "Views to return (default ['isometric', 'front', 'top']; "
+            "use ['all'] for 8-view contact sheet or [] for metrics only)."
         ),
-        "resolution": "Render resolution: 512 (default) or 1024 for fine detail.",
-        "crop": "Normalized crop box [ymin, xmin, ymax, xmax] (0.0 to 1.0) to zoom into a sub-region.",
+        "resolution": "Render resolution: 512 (default) or 1024.",
+        "crop": "Normalized crop box [ymin, xmin, ymax, xmax] (0.0-1.0).",
     },
     "get_view_images": {
         "description": (
-            "Retrieve rendered view image(s) from the latest cad_build without recompiling. "
-            "Valid views: 'all' (8-view contact sheet, default), 'isometric', 'isometric_negative', "
-            "'top', 'bottom', 'front', 'back', 'left', 'right'."
+            "Fetch rendered view(s) from the latest cad_build without recompiling. "
+            "Views: 'all' (default), 'isometric', 'isometric_negative', 'top', 'bottom', 'front', 'back', 'left', 'right'."
         ),
-        "views": "List of views to inspect (defaults to ['all']).",
-        "crop": "Normalized crop box [ymin, xmin, ymax, xmax] (0.0 to 1.0) to zoom into a sub-region.",
+        "views": "List of views to return (default ['all']).",
+        "crop": "Normalized crop box [ymin, xmin, ymax, xmax] (0.0-1.0).",
     },
     "question": {
         "description": (
-            "Ask blocking clarification questions in a single batch, then stop and wait. "
-            "Use ONLY when conflicting or missing requirements make it impossible to proceed; "
-            "otherwise infer standard dimensions."
+            "Ask blocking clarification questions in one batch (max 3), then wait for answers. "
+            "Use only when missing or conflicting requirements prevent proceeding."
         ),
         "title": "Optional short heading.",
-        "questions": "Blocking questions to present in one form (max 3).",
-        "id": "Short key, such as hole_diameter.",
-        "question": "Direct user-facing question.",
-        "input_type": "Control type: 'text' (default), 'number', 'select', or 'multiselect'.",
+        "questions": "Questions to present in one form (max 3).",
+        "id": "Short key, e.g. hole_diameter.",
+        "question": "User-facing question text.",
+        "input_type": "'text' (default), 'number', 'select', or 'multiselect'.",
         "options": "Choices list (required for 'select' and 'multiselect').",
-        "required": "Whether an answer is mandatory (defaults to true).",
+        "required": "Whether an answer is mandatory (default true).",
     },
     "python": {
         "description": (
-            "Execute stateless Python code for exact mathematical, geometric, and physical engineering verification in an isolated sandbox (5s timeout). "
-            "Supports parallel execution: call in parallel alongside write_file or edit_file to programmatically assert Z-stack continuity, wall/hole clearances, overhang angles (<= 45 deg), and Center of Mass stability, or call first (single or parallel batch) when solving unknown coordinates. "
-            "Use NumPy (`import numpy as np` or pre-imported `np`) as the primary backbone for coordinate arrays, vectors, matrices, polygon vertices, and trigonometry. "
-            "Use SymPy (`import sympy as sp` or pre-imported `sp`) as the engineering constraint solver for symbolic equations (sp.solve, sp.Eq, sp.symbols), tangents, gear/thread geometry, and tolerances. "
-            "Use standard `math` for simple scalar operations. Only `numpy`, `sympy`, and whitelisted Python stdlib math/utility modules are available; third-party packages (`scipy`, `shapely`, `trimesh`, etc.) are not installed and are blocked. Multi-line scripts with print() and automatic return of the last expression are supported."
+            "Run stateless Python (5s timeout) for geometry/math calculations. "
+            "Pre-imported: np (numpy), sp (sympy), math, plus stdlib math/utility modules. "
+            "External packages like scipy/shapely/trimesh are unavailable."
         ),
-        "code": "Python code or expression to execute. Pre-imported: np (numpy), sp (sympy), math, cmath, Fraction, Decimal, statistics, itertools, functools, collections, json, re. Do not import scipy, shapely, or other external packages.",
+        "code": "Python code to execute (print() and last-expression return supported).",
     },
 }
 
@@ -564,4 +459,3 @@ UI_EXAMPLE_PROMPTS = [
         "prompt": "Create a snap-fit test coupon with two flexible cantilever arms.",
     },
 ]
-

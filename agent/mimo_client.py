@@ -71,6 +71,8 @@ class MiMoClient(ChatCompletionsClient):
                 message.pop("reasoning_details", None)
                 if thinking_enabled:
                     if isinstance(reasoning, str) and reasoning.strip():
+                        if len(reasoning) > 12000:
+                            reasoning = "...[earlier reasoning truncated]...\n" + reasoning[-12000:]
                         message["reasoning_content"] = reasoning
                     elif message.get("tool_calls") and "reasoning_content" not in message:
                         message["reasoning_content"] = ""

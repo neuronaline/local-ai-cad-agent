@@ -218,6 +218,10 @@ class OpenRouterClient(ChatCompletionsClient):
             "messages": self.sanitize_messages(messages),
             "stream": True,
         }
+        # Pinned providers run with ``require_parameters``; skip ``stream_options`` so
+        # endpoints that do not advertise it are not rejected (404 "No endpoints found").
+        if not self.settings.openrouter_force_provider:
+            payload["stream_options"] = {"include_usage": True}
         if tools:
             payload["tools"] = tools
         if self.settings.llm_max_completion_tokens:

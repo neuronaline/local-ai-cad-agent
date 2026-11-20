@@ -488,6 +488,8 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # the wire payload from the agent's canonical in-memory transcript so
         # those hints cannot accumulate across tool-loop iterations.
         item = deepcopy(original)
+        item.pop("synthetic", None)
+        item.pop("continuation", None)
         if item.get("role") == "system" and isinstance(item.get("content"), str):
             system_messages.append(item)
         else:
@@ -592,46 +594,21 @@ def sanitize_messages(
 ) -> list[dict[str, Any]]:
     """Strip only unsupported assistant metadata, retaining content and tools.
 
-    When ``preserve_reasoning`` is set, ``reasoning`` / ``reasoning_details`` are
-    retained across all assistant turns in the active user run (after the last
-    non-synthetic user message) so the active tool-loop prefix remains strictly
-    append-only for provider prompt caches, while stale reasoning from prior
-    completed runs is dropped.
+    History is never filtered or rewritten: earlier messages (including synthetic
+    nudges and the assistant turns that close dangling tool results) are sent
+    exactly as in previous requests, keeping the prefix append-only for provider
+    prompt caches and the role sequence valid. When ``preserve_reasoning`` is
+    set, ``reasoning`` / ``reasoning_details`` are retained on every assistant
+    turn except aborted ``Task stopped.`` stubs.
     """
-    last_user_idx = -1
-    for idx, message in enumerate(messages):
-        if message.get("role") == "user" and not message.get("synthetic"):
-            last_user_idx = idx
-
     cleaned: list[dict[str, Any]] = []
-    for idx, message in enumerate(messages):
-        # Filter stale synthetic truncation artifacts from prior completed runs (idx < last_user_idx)
-        if idx < last_user_idx and message.get("synthetic") is True:
-            role = message.get("role")
-            content_str = str(message.get("content") or "").strip().lower()
-            if role == "user":
-                if any(
-                    marker in content_str
-                    for marker in (
-                        "critical: output token limit reached",
-                        "critical: your previous tool call",
-                        "critical: reasoning finished but no tool call",
-                    )
-                ):
-                    continue
-            elif role == "assistant":
-                has_tools = bool(message.get("tool_calls"))
-                if not has_tools and content_str != "task stopped.":
-                    continue
-
+    for message in messages:
         if message.get("role") == "assistant":
             is_aborted_stub = (
                 not message.get("tool_calls")
                 and (message.get("content") or "").strip() == "Task stopped."
             )
-            keep_reasoning = (
-                preserve_reasoning and idx > last_user_idx and not is_aborted_stub
-            )
+            keep_reasoning = preserve_reasoning and not is_aborted_stub
             cleaned.append(
                 sanitize_assistant_message(
                     message,
@@ -754,22 +731,11 @@ def relocate_tool_images(
     relocated: list[dict[str, Any]] = []
     batch_images: list[dict[str, Any]] = []
     emitted_batch_indices: list[int] = []
-    historical_batch_indices: list[int] = []
-    batch_is_historical = False
-
-    last_real_user_idx = -1
-    for idx, message in enumerate(messages):
-        if message.get("role") == "user" and not message.get("synthetic"):
-            last_real_user_idx = idx
 
     def flush_batch_images() -> None:
-        nonlocal batch_is_historical
         if not batch_images:
             return
-        emitted_idx = len(relocated)
-        emitted_batch_indices.append(emitted_idx)
-        if batch_is_historical:
-            historical_batch_indices.append(emitted_idx)
+        emitted_batch_indices.append(len(relocated))
         relocated.append(
             {
                 "role": "user",
@@ -780,9 +746,8 @@ def relocate_tool_images(
             }
         )
         batch_images.clear()
-        batch_is_historical = False
 
-    for idx, message in enumerate(messages):
+    for message in messages:
         role = message.get("role")
         content = message.get("content")
         if (
@@ -817,27 +782,20 @@ def relocate_tool_images(
         else:
             tool_copy["content"] = "Visual inspection completed."
         relocated.append(tool_copy)
-        if not batch_images:
-            batch_is_historical = idx < last_real_user_idx
         batch_images.extend(deepcopy(part) for part in image_parts)
     flush_batch_images()
 
-    omitted_msg = {
-        "role": "user",
-        "content": (
-            f"{TOOL_IMAGE_PROMPT} "
-            "[Earlier rendered view images omitted to preserve context window.]"
-        ),
-    }
-    evicted: set[int] = set()
-    if len(historical_batch_indices) > 1:
-        for stale_idx in historical_batch_indices[:-1]:
-            relocated[stale_idx] = dict(omitted_msg)
-            evicted.add(stale_idx)
-
-    remaining_indices = [i for i in emitted_batch_indices if i not in evicted]
-    if max_image_batches > 0 and len(remaining_indices) > max_image_batches:
-        for stale_idx in remaining_indices[:-max_image_batches]:
+    # Keep up to ``max_image_batches`` most recent batches append-only so follow-up
+    # user messages do not prematurely rewrite earlier turns and bust prompt caches.
+    if max_image_batches > 0 and len(emitted_batch_indices) > max_image_batches:
+        omitted_msg = {
+            "role": "user",
+            "content": (
+                f"{TOOL_IMAGE_PROMPT} "
+                "[Earlier rendered view images omitted to preserve context window.]"
+            ),
+        }
+        for stale_idx in emitted_batch_indices[:-max_image_batches]:
             relocated[stale_idx] = dict(omitted_msg)
     return relocated
 
@@ -1118,25 +1076,18 @@ def iter_lines_with_cancel(
 
 
 def is_continuation_messages(messages: list[dict[str, Any]] | None) -> bool:
-    """Return True when the trailing message is a synthetic truncation/reasoning continuation nudge."""
+    """Return True when the trailing message is a truncation or reasoning-only continuation nudge.
+
+    The agent flags those nudges with ``continuation: True`` and always sends them
+    as the freshly appended last message, so no content matching is needed.
+    """
     if not messages:
         return False
     last = messages[-1]
-    if not isinstance(last, dict) or last.get("role") != "user":
-        return False
-    content = str(last.get("content") or "").lower()
-    if last.get("synthetic"):
-        return (
-            "token limit" in content
-            or "cease all internal reasoning" in content
-            or "without repeating your reasoning" in content
-            or "reasoning finished but no tool call" in content
-            or "do not reason further" in content
-        )
     return (
-        "critical: output token limit reached" in content
-        or "critical: your previous tool call" in content
-        or "critical: reasoning finished but no tool call" in content
+        isinstance(last, dict)
+        and last.get("role") == "user"
+        and last.get("continuation") is True
     )
 
 

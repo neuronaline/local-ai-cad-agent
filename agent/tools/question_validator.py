@@ -50,6 +50,12 @@ class QuestionValidator:
         return False
 
     @staticmethod
+    def _matches_option(value: str, options: list[object]) -> bool:
+        """Accept a trimmed, case-insensitive match against the option strings."""
+        wanted = value.strip().casefold()
+        return any(str(o).strip().casefold() == wanted for o in options)
+
+    @staticmethod
     def _validate_multi(questions: list[dict[str, object]], answers: dict[str, object]) -> bool:
         """Validate a JSON dict of answers against a multi-question schema."""
         for q in questions:
@@ -62,11 +68,6 @@ class QuestionValidator:
             input_type = q.get("input_type", "text")
             value = answers.get(qid, "")
 
-            # ``multiselect`` answers are JSON arrays (preferred) or legacy
-            # comma-separated strings. Treat both as legitimate "non-text"
-            # values and validate them below — the previous implementation
-            # bailed on ``not isinstance(value, str)`` before the multiselect
-            # branch could ever run, which made every JSON-array answer fail.
             if input_type == "multiselect":
                 options = q.get("options", [])
                 if not isinstance(options, list):
@@ -76,25 +77,17 @@ class QuestionValidator:
                 elif isinstance(value, str):
                     selected = [v.strip() for v in value.split(",") if v.strip()]
                 else:
-                    # Anything else (number, null, …) is not a valid multiselect
-                    # payload. Fall through to the required-check below.
                     selected = []
                 if not selected:
-                    # Empty selection is only valid for optional multiselects.
                     if required:
                         return False
                     continue
-                str_options = {str(o) for o in options} | set(options)
-                if not all(v in str_options for v in selected):
+                if not all(QuestionValidator._matches_option(v, options) for v in selected):
                     return False
                 continue
 
-            # Numeric questions and selections may arrive as JSON numbers (e.g. ``25`` or
-            # ``3.14``) when the web UI or API client serialises the
-            # payload. Normalise those to strings so the downstream validators
-            # can process them; ``bool`` is rejected because Python
-            # treats it as an ``int`` subclass and ``True`` / ``False`` are
-            # never legitimate numeric answers here.
+            # JSON numbers are valid number/select answers; ``bool`` is an ``int``
+            # subclass but never a legitimate numeric answer.
             if (
                 input_type in ("number", "select")
                 and isinstance(value, (int, float))
@@ -102,8 +95,6 @@ class QuestionValidator:
             ):
                 value = str(value)
 
-            # All other input types expect a string. Reject non-string payloads
-            # (e.g. a stray list, None, or number) outright.
             if not isinstance(value, str):
                 if required:
                     return False
@@ -117,14 +108,11 @@ class QuestionValidator:
                 options = q.get("options", [])
                 if not isinstance(options, list):
                     return False
-                str_options = {str(o) for o in options} | set(options)
-                if value not in str_options:
+                if not QuestionValidator._matches_option(value, options):
                     return False
             elif input_type == "number":
                 if not QuestionValidator._is_valid_number_with_unit(value):
                     return False
-            # Plain "text" answers only need to be non-empty strings, which the
-            # strip() check above already enforced.
         return True
 
     @staticmethod
@@ -141,13 +129,11 @@ class QuestionValidator:
             options = question.get("options", [])
             if not isinstance(options, list):
                 return False
-            str_options = {str(o) for o in options} | set(options)
-            return isinstance(answer, str) and answer in str_options
+            return isinstance(answer, str) and QuestionValidator._matches_option(answer, options)
         if input_type == "multiselect":
             options = question.get("options", [])
             if not isinstance(options, list):
                 return False
-            str_options = {str(o) for o in options} | set(options)
             if isinstance(answer, list):
                 selected = [str(v).strip() for v in answer if str(v).strip()]
             elif isinstance(answer, str):
@@ -161,35 +147,42 @@ class QuestionValidator:
                     selected = [value.strip() for value in answer.split(",") if value.strip()]
             else:
                 return False
-            return bool(selected) and all(v in str_options for v in selected)
+            return bool(selected) and all(
+                QuestionValidator._matches_option(v, options) for v in selected
+            )
         if not isinstance(answer, str):
             return False
         if input_type == "number":
             return QuestionValidator._is_valid_number_with_unit(answer)
         return bool(answer.strip())
 
+    # Optional "%" prefix (e.g. "%20"), one dot/comma decimal number, optional unit suffix.
     _NUMBER_UNIT_RE = re.compile(
-        r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*([a-zA-Z°]+)?\s*$"
+        r"^\s*(?:%\s*)?([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?)\s*([^\d\s]+)?\s*$"
     )
     _VALID_UNITS = frozenset(
-        {"mm", "cm", "m", "in", "inch", "inches", "deg", "degree", "degrees", "°", "rad"}
+        {
+            "mm", "cm", "m", "in", "inch", "inches", '"',
+            "deg", "degree", "degrees", "°", "derece", "rad",
+            "%", "adet", "pcs", "x", "g", "kg", "ml", "l",
+        }
     )
 
     @classmethod
     def _is_valid_number_with_unit(cls, value: str) -> bool:
-        """Accept a finite number, optionally suffixed with a length or angle unit."""
+        """Accept a finite number (dot or comma decimal) with optional common unit."""
         if not isinstance(value, str):
             return False
         match = cls._NUMBER_UNIT_RE.match(value)
         if not match:
             return False
         try:
-            number = float(match.group(1))
+            number = float(match.group(1).replace(",", "."))
         except ValueError:
             return False
         if not math.isfinite(number):
             return False
         unit = match.group(2)
         if unit:
-            return unit.lower() in cls._VALID_UNITS
+            return unit.casefold() in cls._VALID_UNITS
         return True

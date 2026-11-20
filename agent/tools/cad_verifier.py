@@ -63,25 +63,23 @@ _BOSL2_HINT_SYMBOLS: frozenset[str] = frozenset({
 })
 
 MIN_FEATURE_RATIO = 0.50
-TWO_PERIMETER_RATIO = 1.65
 MIN_LAYER_HEIGHT_MM = 0.08
 ZERO_BED_CONTACT_MM2 = 0.50
-LOW_BED_CONTACT_MM2 = 3.00
-LOW_BED_CONTACT_RATIO = 0.015
-CROWDED_PART_GAP_MM = 2.00
+ZERO_BED_CONTACT_MIN_VOL_MM3 = 100.0
 
 PHYSICAL_WARNING_CODES: frozenset[str] = frozenset({
+    "FLOATING_DISCONNECTED_SOLID",
+    "ZERO_BED_CONTACT",
     "SEVERE_OVERHANG",
     "PERFORATED_UNSUPPORTED_CEILING",
     "UNSUPPORTED_FLOATING_FEATURE",
     "UNSTABLE_CENTER_OF_MASS",
-    "LOW_BED_CONTACT",
-    "SINGLE_PERIMETER_LOCAL_WALL",
+    "THIN_LOCAL_WALL",
+    "THIN_WALL_SHELL",
+    "THIN_BOUNDING_DIMENSION",
     "BUILD_VOLUME_EXCEEDED",
     "INVERTED_NORMALS",
     "TRAPPED_INTERNAL_CAVITY",
-    "CROWDED_PART_LAYOUT",
-    "DISCONNECTED_SOLIDS",
 })
 
 
@@ -99,61 +97,6 @@ def _strip_comments_preserve_lines(code: str) -> str:
         return "\n" * s.count("\n")
 
     return re.sub(r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*', _repl, code, flags=re.DOTALL)
-
-
-def _detect_expected_part_count(code: str) -> int | None:
-    """Extract the expected number of parts when PART_TYPE / part_mode defines explicit single-part variants."""
-    clean = _strip_comments_preserve_lines(code)
-    non_part_tokens = {
-        "ALL",
-        "PLATE",
-        "BOTH",
-        "ASSEMBLY",
-        "SET",
-        "COMBINED",
-        "PRINT_BED",
-        "PRINT_PLATE",
-        "PRINT_PLATE_ALL",
-        "EXPLODED",
-        "DEBUG",
-        "PREVIEW",
-        "SECTION",
-        "CUTAWAY",
-        "CROSS_SECTION",
-        "TEST",
-        "NONE",
-        "FIT_TEST",
-        "TOLERANCE_TEST",
-    }
-    # Prefer explicit Customizer option comment when present: PART_TYPE = "ALL"; // [ALL, BOTTLE, CAP]
-    comment_match = re.search(
-        r"^[ \t]*(?:PART_TYPE|PART_MODE|MODE|LAYOUT)[ \t]*=[ \t]*[\"\'][^\"\']+[\"\'][ \t]*;[ \t]*//[ \t]*\[([^\]]+)\]",
-        code,
-        re.MULTILINE | re.IGNORECASE,
-    )
-    if comment_match:
-        opts = [
-            opt.strip().split(":")[0].strip().strip("\"'").upper()
-            for opt in comment_match.group(1).split(",")
-        ]
-        single_opts = {o for o in opts if o and o not in non_part_tokens}
-        if len(single_opts) >= 2:
-            return len(single_opts)
-
-    variants_by_selector: dict[str, set[str]] = {}
-    for m in re.finditer(
-        r"\b(PART_TYPE|PART_MODE|LAYOUT|MODE|VIEW)\s*==\s*[\"\']([A-Za-z0-9_]+)[\"\']",
-        clean,
-        re.IGNORECASE,
-    ):
-        sel = m.group(1).upper()
-        token = m.group(2).upper()
-        if token not in non_part_tokens:
-            variants_by_selector.setdefault(sel, set()).add(token)
-    for variants in variants_by_selector.values():
-        if len(variants) >= 2:
-            return len(variants)
-    return None
 
 
 def _detect_multi_part_intent(code: str) -> tuple[bool, bool, str | None]:
@@ -312,10 +255,7 @@ class CadVerifier:
         else:
             mesh_findings, mesh_meta = self._verify_mesh(
                 preview_path,
-                multi_part_intent=bool(code_meta.get("multi_part_intent")),
                 is_assembly=bool(code_meta.get("is_assembly")),
-                assembly_mode_name=code_meta.get("assembly_mode_name"),
-                expected_part_count=code_meta.get("expected_part_count"),
                 precomputed_metrics=precomputed_metrics,
             )
 
@@ -392,17 +332,29 @@ class CadVerifier:
             syntax_error = True
 
         for line_num, line in enumerate(clean_code.splitlines(), start=1):
-            # 3. Minkowski ban (including BOSL2 3D minkowski wrappers)
+            # 3. Unconditional 3D minkowski wrappers (CRITICAL) vs bare minkowski() (WARNING)
+            wrap_m = OpenScadPreflight.MINKOWSKI_3D_WRAPPER_PATTERN.search(line)
+            if wrap_m:
+                fn_name = wrap_m.group(1)
+                findings.append(
+                    Finding(
+                        category="CRITICAL",
+                        code="MINKOWSKI_DETECTED",
+                        message=f"3D minkowski wrapper {fn_name}() detected at line {line_num}.",
+                        line=line_num,
+                        impact="Freezes OpenSCAD CGAL evaluation. Use 2D offset(), hull(), or BOSL2 cuboid()/cyl()/offset_sweep() instead.",
+                    )
+                )
             mink_m = OpenScadPreflight.MINKOWSKI_PATTERN.search(line)
             if mink_m:
                 fn_name = mink_m.group(1)
                 findings.append(
                     Finding(
-                        category="CRITICAL",
+                        category="WARNING",
                         code="MINKOWSKI_DETECTED",
-                        message=f"Use of 3D {fn_name}() detected at line {line_num}.",
+                        message=f"Use of {fn_name}() detected at line {line_num}.",
                         line=line_num,
-                        impact="Causes severe OpenSCAD compiler freezing and timeouts. Use hull(), 2D offset(), or BOSL2 cuboid()/cyl()/offset_sweep() instead.",
+                        impact="3D minkowski() operations can be slow on complex geometry. Prefer hull(), 2D offset(), or BOSL2 rounding when practical.",
                     )
                 )
 
@@ -471,15 +423,25 @@ class CadVerifier:
 
         for sl_m in re.finditer(r"\bslices\s*=\s*([0-9]+)", clean_code):
             sl_val = int(sl_m.group(1))
-            if sl_val > 180:
-                line_num = clean_code[: sl_m.start()].count("\n") + 1
+            line_num = clean_code[: sl_m.start()].count("\n") + 1
+            if sl_val > 500:
                 findings.append(
                     Finding(
                         category="CRITICAL",
                         code="PREFLIGHT_BLOCKED",
-                        message=f"Excessive extrusion slices = {sl_val} (> 180) at line {line_num}.",
+                        message=f"Excessive extrusion slices = {sl_val} (> 500) at line {line_num}.",
                         line=line_num,
                         impact="Exceeds maximum safe slice limit and stalls OpenSCAD compilation.",
+                    )
+                )
+            elif sl_val > 300:
+                findings.append(
+                    Finding(
+                        category="WARNING",
+                        code="EXCESSIVE_SLICES",
+                        message=f"High extrusion slices = {sl_val} (> 300) at line {line_num}.",
+                        line=line_num,
+                        impact="High slice counts may slow down CSG compilation.",
                     )
                 )
 
@@ -522,16 +484,6 @@ class CadVerifier:
                         message=f"Disable scene modifier '*' found at line {line_num} ('*{target}').",
                         line=line_num,
                         impact="This subtree is disabled and omitted from the exported STL mesh.",
-                    )
-                )
-            elif mod_char == "%":
-                findings.append(
-                    Finding(
-                        category="INFO",
-                        code="BACKGROUND_MODIFIER_OMITTED",
-                        message=f"Background modifier '%' found at line {line_num} ('%{target}').",
-                        line=line_num,
-                        impact="Background modifier geometry is visual-only in OpenSCAD GUI and intentionally omitted from STL export.",
                     )
                 )
 
@@ -678,7 +630,7 @@ class CadVerifier:
                         )
                     )
 
-        # 7. Golden Rules: $fn check
+        # 7. Extreme $fn guard (only flag runaway values, never style choices)
         fn_matches = list(re.finditer(r"\$fn\s*=\s*([0-9]+)", clean_code))
         fn_val = None
         global_fn_m = re.search(r"^[ \t]*\$fn\s*=\s*([0-9]+)\s*;", clean_code, re.MULTILINE)
@@ -687,114 +639,47 @@ class CadVerifier:
         elif fn_matches:
             fn_val = int(fn_matches[0].group(1))
 
-        fa_match = re.search(r"\$fa\s*=\s*([0-9\.]+)\s*;", clean_code)
-        fs_match = re.search(r"\$fs\s*=\s*([0-9\.]+)\s*;", clean_code)
-        has_adaptive_facets = bool(fa_match and fs_match)
-
-        if fn_val is None and not has_adaptive_facets:
-            findings.append(
-                Finding(
-                    category="INFO",
-                    code="MISSING_FN",
-                    message="No global $fn declared at top of model.scad (e.g. $fn = 32; or $fa = 6; $fs = 1;).",
-                    impact="Circles and cylinders will render with default facets.",
-                    suggestion="Declare $fn = 64; or $fa = 6; $fs = 1; at top of model.scad.",
-                )
-            )
-        elif fn_val is not None and fn_val < 16:
-            findings.append(
-                Finding(
-                    category="INFO",
-                    code="LOW_FN",
-                    message=f"Global $fn is set to {fn_val} (< 16).",
-                    impact="Cylindrical surfaces will have noticeable polygonal faceting.",
-                    suggestion="Increase $fn to at least 32 or 64 for circular primitives.",
-                )
-            )
-
         for fm in fn_matches:
             val = int(fm.group(1))
             line_num = clean_code[: fm.start()].count("\n") + 1
-            if val > 256:
+            if val > 512:
                 findings.append(
                     Finding(
                         category="CRITICAL",
                         code="PREFLIGHT_BLOCKED",
-                        message=f"$fn is set to {val} (> 256) at line {line_num}.",
+                        message=f"$fn is set to {val} (> 512) at line {line_num}.",
                         line=line_num,
-                        impact="Exceeds maximum safe facet limit (256) and stalls OpenSCAD compilation.",
-                        suggestion="Keep $fn <= 64 for standard features, or <= 36 for threads.",
+                        impact="Exceeds maximum safe facet limit (512) and stalls OpenSCAD compilation.",
                     )
                 )
-            elif val > 128:
+            elif val > 256:
                 findings.append(
                     Finding(
                         category="WARNING",
                         code="EXCESSIVE_FN",
-                        message=f"$fn is set to {val} (> 128) at line {line_num}.",
+                        message=f"$fn is set to {val} (> 256) at line {line_num}.",
                         line=line_num,
-                        impact="Excessive triangle count causes slow rendering and sandbox timeouts.",
-                        suggestion="Keep $fn <= 64 for standard features, or <= 36 for threads.",
+                        impact="Very high triangle count may slow rendering.",
                     )
                 )
 
-        # 8. Golden Rules: EPS constant & difference() cutter overshoot rule
-        # With BOSL2 included, EPSILON is BOSL2's reserved 1e-9 constant, not a cutter overlap.
+        # Metadata extraction (non-nagging)
         eps_names = "EPS|eps|epsilon" if uses_bosl2 else "EPS|eps|EPSILON|epsilon"
-        eps_match = re.search(
-            rf"\b({eps_names})\s*=\s*([0-9\.]+(?:[eE][-+]?[0-9]+)?)\s*;",
-            clean_code,
+        has_eps = (
+            re.search(
+                rf"\b({eps_names})\s*=\s*([0-9\.]+(?:[eE][-+]?[0-9]+)?)\s*;",
+                clean_code,
+            )
+            is not None
         )
-        has_eps = eps_match is not None
-        diff_matches = list(re.finditer(r"\bdifference\s*\(\s*\)", clean_code))
-        if diff_matches:
-            if not has_eps:
-                findings.append(
-                    Finding(
-                        category="INFO",
-                        code="MISSING_EPS",
-                        message="difference() used without EPS constant declared (e.g. EPS = 0.01;).",
-                        impact="Subtractions and cutter geometry risk non-manifold coincident faces and Z-fighting.",
-                        suggestion="Define EPS = 0.01; at the top to give difference() cutters slight overlap.",
-                    )
-                )
-            else:
-                eps_name = eps_match.group(1)
-                eps_count = len(re.findall(rf"\b{re.escape(eps_name)}\b", clean_code))
-                has_numeric_offset = bool(
-                    re.search(r"[-+]\s*(?:0\.0[1-9]|0\.1|0\.00[1-9]|1|2)\b", clean_code)
-                )
-                if eps_count <= 1 and not has_numeric_offset:
-                    findings.append(
-                        Finding(
-                            category="INFO",
-                            code="UNUSED_EPS_IN_CUTTERS",
-                            message=f"{eps_name} is declared but never referenced in difference() cutters (expected -{eps_name} offset or +2*{eps_name} length).",
-                            impact="Cutters sharing exact boundaries with target create non-manifold coincident faces and Z-fighting.",
-                            suggestion=f"Use -{eps_name} offset or +2*{eps_name} height on through-hole cutters.",
-                        )
-                    )
-
-        # 9. Parameters check (accepts numeric literals and parametric expressions)
         declared_params = re.findall(
             r"^[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=[^;]+;",
             clean_code,
             re.MULTILINE,
         )
         param_names = [p for p in declared_params if p != "EPS" and not p.startswith("$")]
-        if not param_names:
-            findings.append(
-                Finding(
-                    category="INFO",
-                    code="NO_UPPERCASE_PARAMETERS",
-                    message="No UPPER_CASE parameters defined at top of model.scad.",
-                    impact="Hardcoded magic numbers inside geometry violate design principles and reduce maintainability.",
-                    suggestion="Define design dimensions as uppercase constants at top (e.g. WIDTH = 50;).",
-                )
-            )
 
         multi_part, is_assembly, mode_name = _detect_multi_part_intent(code)
-        expected_parts = _detect_expected_part_count(code) if multi_part else None
         code_meta = {
             "exists": True,
             "syntax_valid": not syntax_error,
@@ -804,17 +689,13 @@ class CadVerifier:
             "multi_part_intent": multi_part,
             "is_assembly": is_assembly,
             "assembly_mode_name": mode_name,
-            "expected_part_count": expected_parts,
         }
         return findings, code_meta
 
     def _verify_mesh(
         self,
         stl_path: Path,
-        multi_part_intent: bool = False,
         is_assembly: bool = False,
-        assembly_mode_name: str | None = None,
-        expected_part_count: int | None = None,
         precomputed_metrics: dict[str, Any] | None = None,
     ) -> tuple[list[Finding], dict[str, Any]]:
         findings: list[Finding] = []
@@ -963,6 +844,8 @@ class CadVerifier:
                         suggestion=bosl2_hint,
                     )
                 )
+            elif "deprecated" in msg_lower:
+                continue
             else:
                 findings.append(
                     Finding(
@@ -1031,29 +914,29 @@ class CadVerifier:
                             )
                         )
 
-            # Nozzle-aware minimum feature width (XY) and minimum layer height (Z) check
+            # Nozzle-aware minimum feature width (XY) and minimum layer height (Z) advisory check
             min_xy_dim = min(dim_x, dim_y)
             if min_xy_dim < MIN_FEATURE_RATIO * nozzle_dia:
                 findings.append(
                     Finding(
-                        category="CRITICAL",
+                        category="WARNING",
                         code="THIN_BOUNDING_DIMENSION",
                         message=(
-                            f"Model horizontal bounding dimension ({min_xy_dim:.3f} mm) is below minimum "
-                            f"extrudable feature width ({MIN_FEATURE_RATIO * nozzle_dia:.2f} mm for a {nozzle_dia:.2f} mm nozzle)."
+                            f"Model horizontal bounding dimension ({min_xy_dim:.3f} mm) is below typical "
+                            f"extrudable width ({MIN_FEATURE_RATIO * nozzle_dia:.2f} mm for a {nozzle_dia:.2f} mm nozzle)."
                         ),
-                        impact=f"Horizontal features below {MIN_FEATURE_RATIO * nozzle_dia:.2f} mm cannot be extruded by standard slicers.",
+                        impact=f"Features narrower than {MIN_FEATURE_RATIO * nozzle_dia:.2f} mm may be skipped by FDM slicers.",
                     )
                 )
             elif dim_z < MIN_LAYER_HEIGHT_MM:
                 findings.append(
                     Finding(
-                        category="CRITICAL",
+                        category="WARNING",
                         code="THIN_BOUNDING_DIMENSION",
                         message=(
-                            f"Model Z height ({dim_z:.3f} mm) is thinner than minimum printable layer height ({MIN_LAYER_HEIGHT_MM:.2f} mm)."
+                            f"Model Z height ({dim_z:.3f} mm) is thinner than typical minimum FDM layer height ({MIN_LAYER_HEIGHT_MM:.2f} mm)."
                         ),
-                        impact="Models thinner than a single print layer produce empty slicer toolpaths.",
+                        impact="Models thinner than one print layer may slice empty in FDM slicers.",
                     )
                 )
 
@@ -1127,17 +1010,17 @@ class CadVerifier:
             )
 
         micro_debris_count = int(cached_metrics.get("micro_debris_count", 0) or 0)
-        if micro_debris_count > 0:
+        if micro_debris_count >= 5:
             findings.append(
                 Finding(
                     category="WARNING",
                     code="DEGENERATE_CSG_DEBRIS",
-                    message=f"Model has {micro_debris_count} microscopic disconnected CSG sliver(s)/debris (<0.01 mm³).",
-                    impact="Coincident cutter surfaces or boolean tolerance slivers detected. Ensure boolean cutters extend past boundaries with EPS.",
+                    message=f"Model has {micro_debris_count} microscopic disconnected CSG slivers (<0.01 mm³).",
+                    impact="Repeated coplanar cutter surfaces or boolean slivers detected; add EPS overlap to cutters.",
                 )
             )
 
-        # 4. Disconnected Solid Components & Floating Part Check
+        # 4. Floating Part Check (advisory WARNING so intentional assemblies are never hard-blocked)
         floating_solid_count = int(cached_metrics.get("floating_solid_count", 0) or 0)
         solids_min_z = cached_metrics.get("solids_min_z") or []
         printability = cached_metrics.get("printability") or {}
@@ -1145,112 +1028,32 @@ class CadVerifier:
         components_raw = cached_metrics.get("components")
         components = components_raw if isinstance(components_raw, list) else []
 
-        if solid_count > 1:
-            if is_assembly:
-                findings.append(
-                    Finding(
-                        category="WARNING",
-                        code="ASSEMBLY_VIEW_NOT_PRINT_VERIFIED",
-                        message=(
-                            f"Model is rendered in assembly view"
-                            f"{f' ({assembly_mode_name})' if assembly_mode_name else ''} with {solid_count} components "
-                            f"positioned in 3D functional space; printability checks are skipped."
-                        ),
-                        impact=(
-                            "Assembly view visualizes components in operating positions and is not directly printable. "
-                            "Switch to individual part mode or plate layout (PART_TYPE = \"ALL\") for print verification."
-                        ),
-                    )
-                )
-            elif floating_solid_count > 0:
-                if floating_solids:
-                    solids_desc = [
-                        f"Z: [{s.get('min_z')}..{s.get('max_z')}] mm, center: ({(s.get('center_xy') or [0, 0])[0]}, {(s.get('center_xy') or [0, 0])[1]}) mm, size: {s.get('bbox_mm') or []} mm"
-                        for s in floating_solids[:3]
-                    ]
-                    part_detail = f" ({'; '.join(solids_desc)})"
-                else:
-                    floating_zs = [z for z in solids_min_z[1:] if z > (solids_min_z[0] if solids_min_z else 0.0) + 0.05]
-                    part_detail = f" (at Z = {floating_zs} mm)" if floating_zs else ""
+        if solid_count > 1 and not is_assembly and floating_solid_count > 0:
+            if floating_solids:
+                solids_desc = [
+                    f"Z: [{s.get('min_z')}..{s.get('max_z')}] mm, center: ({(s.get('center_xy') or [0, 0])[0]}, {(s.get('center_xy') or [0, 0])[1]}) mm, size: {s.get('bbox_mm') or []} mm"
+                    for s in floating_solids[:3]
+                ]
+                part_detail = f" ({'; '.join(solids_desc)})"
+            else:
+                floating_zs = [z for z in solids_min_z[1:] if z > (solids_min_z[0] if solids_min_z else 0.0) + 0.05]
+                part_detail = f" (at Z = {floating_zs} mm)" if floating_zs else ""
 
-                findings.append(
-                    Finding(
-                        category="CRITICAL",
-                        code="FLOATING_DISCONNECTED_SOLID",
-                        message=(
-                            f"Model has {floating_solid_count} disconnected solid component(s) floating in mid-air{part_detail} "
-                            f"out of {solid_count} total solids."
-                        ),
-                        impact=(
-                            "A feature (such as a bottle neck, boss, or wall) was severed from its base by an "
-                            "excessive difference() cavity or Z-offset gap, or a separate part is not resting on Z = 0."
-                        ),
-                    )
+            findings.append(
+                Finding(
+                    category="WARNING",
+                    code="FLOATING_DISCONNECTED_SOLID",
+                    message=(
+                        f"Model has {floating_solid_count} disconnected solid component(s) above Z = 0{part_detail} "
+                        f"out of {solid_count} total solids."
+                    ),
+                    impact=(
+                        "If not an intentional assembly view, a feature may have been severed or left ungrounded above the build plate."
+                    ),
                 )
-            if multi_part_intent and not is_assembly and expected_part_count is not None and solid_count != expected_part_count:
-                findings.append(
-                    Finding(
-                        category="WARNING",
-                        code="UNEXPECTED_SOLID_COUNT",
-                        message=(
-                            f"PART_TYPE defines {expected_part_count} part variant(s), but the compiled mesh "
-                            f"contains {solid_count} disconnected solids."
-                        ),
-                        impact=(
-                            "One of the components may be split into disconnected pieces (if solid_count > expected) "
-                            "or fused/missing (if solid_count < expected)."
-                        ),
-                    )
-                )
-            if multi_part_intent and not is_assembly and floating_solid_count == 0:
-                overlapping_part_count = int(cached_metrics.get("overlapping_part_count", 0) or 0)
-                min_part_gap_mm = cached_metrics.get("min_part_gap_mm")
-                if overlapping_part_count > 0:
-                    findings.append(
-                        Finding(
-                            category="WARNING",
-                            code="CROWDED_PART_LAYOUT",
-                            message=(
-                                f"Model has {overlapping_part_count} pair(s) of grounded parts with overlapping XY bounding boxes."
-                            ),
-                            impact=(
-                                "Parts arranged with overlapping or tight XY bounding boxes may collide or fuse on the build plate. "
-                                "Separate components cleanly with PART_GAP >= 10 mm."
-                            ),
-                        )
-                    )
-                elif min_part_gap_mm is not None and min_part_gap_mm < CROWDED_PART_GAP_MM:
-                    findings.append(
-                        Finding(
-                            category="WARNING",
-                            code="CROWDED_PART_LAYOUT",
-                            message=f"Minimum bounding-box clearance between grounded parts is only {min_part_gap_mm:.2f} mm (< {CROWDED_PART_GAP_MM:.1f} mm).",
-                            impact="Parts are arranged too close together on the build plate and may fuse or cause nozzle collisions. Increase PART_GAP to >= 10 mm (minimum >= 3 mm).",
-                        )
-                    )
-                if expected_part_count is None or solid_count == expected_part_count:
-                    findings.append(
-                        Finding(
-                            category="INFO",
-                            code="MULTI_PART_ASSEMBLY",
-                            message=f"Model contains {solid_count} intentional components resting on the build plate.",
-                            impact="Multiple separate components arranged in one file.",
-                        )
-                    )
-            elif not multi_part_intent and floating_solid_count == 0:
-                findings.append(
-                    Finding(
-                        category="WARNING",
-                        code="DISCONNECTED_SOLIDS",
-                        message=(
-                            f"Model contains {solid_count} disconnected solid bodies on the build plate without an explicit "
-                            "multi-part selector (e.g. PART_TYPE = \"ALL\";)."
-                        ),
-                        impact="Parts may be detached unintentionally unless explicitly declared as a multi-part plate layout.",
-                    )
-                )
+            )
 
-        # 5. Printability, Per-Component Stability, Ceiling & Wall Thickness Checks
+        # 5. Printability, Per-Component Stability, Ceiling & Wall Thickness Checks (all advisory)
         # Root-cause gating: skip orientation- and volume-dependent printability checks when topology is invalid.
         is_orientable_manifold = is_watertight and inconsistent_winding_edges == 0
         if not is_orientable_manifold:
@@ -1258,7 +1061,7 @@ class CadVerifier:
                 Finding(
                     category="INFO",
                     code="PRINTABILITY_CHECKS_SKIPPED",
-                    message="Printability and wall-thickness checks skipped until mesh manifold/winding errors are resolved.",
+                    message="Printability checks skipped until mesh manifold/winding errors are resolved.",
                     impact="Orientation- and volume-dependent metrics require a closed, orientable 2-manifold mesh.",
                 )
             )
@@ -1294,43 +1097,22 @@ class CadVerifier:
                         else "Model"
                     )
 
-                    if c_vol > 25.0 and c_bed < ZERO_BED_CONTACT_MM2:
-                        findings.append(
-                            Finding(
-                                category="CRITICAL",
-                                code="ZERO_BED_CONTACT",
-                                message=(
-                                    f"{part_label} has virtually zero flat build plate contact area "
-                                    f"({c_bed:.2f} mm², {c_ratio * 100:.1f}% of footprint)."
-                                ),
-                                impact=(
-                                    "Part rests on a point, dome apex, or knife-edge at Z = 0 and cannot adhere to the build plate. "
-                                    "Ensure every component has a flat horizontal base face resting squarely on Z = 0."
-                                ),
-                            )
-                        )
-                    elif c_vol > 25.0 and (
-                        c_bed < LOW_BED_CONTACT_MM2
-                        or (c_dz >= 5.0 and c_ratio < LOW_BED_CONTACT_RATIO and c_bed < 15.0)
-                    ):
+                    if c_vol > ZERO_BED_CONTACT_MIN_VOL_MM3 and c_bed < ZERO_BED_CONTACT_MM2:
                         findings.append(
                             Finding(
                                 category="WARNING",
-                                code="LOW_BED_CONTACT",
+                                code="ZERO_BED_CONTACT",
                                 message=(
-                                    f"{part_label} has small build plate contact area "
+                                    f"{part_label} has minimal flat build plate contact "
                                     f"({c_bed:.2f} mm², {c_ratio * 100:.1f}% of footprint)."
                                 ),
-                                impact=(
-                                    "Small first-layer contact area risks poor bed adhesion without a brim. "
-                                    "Widen the flat base on Z = 0 or re-orient the part onto a larger flat face."
-                                ),
+                                impact="Part rests on a point or curved face at Z = 0; add a flat base, re-orient, or use slicer supports/raft.",
                             )
                         )
-                    elif c_dz >= 5.0 and c_bed >= 1.0:
+                    elif c_dz >= 20.0 and c_bed >= 1.0:
                         c_stable = c.get("is_statically_stable", True)
                         c_margin = float(c.get("stability_margin_mm", 0.0) or 0.0)
-                        if c_stable is False and c_margin < -0.5:
+                        if c_stable is False and c_margin < -3.0:
                             com_mm = c.get("center_of_mass_mm")
                             support_bounds = c.get("support_footprint_bounds_mm")
                             com_str = (
@@ -1349,13 +1131,10 @@ class CadVerifier:
                                     category="WARNING",
                                     code="UNSTABLE_CENTER_OF_MASS",
                                     message=(
-                                        f"{part_label} Center of Mass {com_str} projects {abs(c_margin):.2f} mm outside "
-                                        f"its convex Z=0 base support footprint ({bounds_str})."
+                                        f"{part_label} Center of Mass {com_str} projects {abs(c_margin):.1f} mm outside "
+                                        f"its Z=0 base footprint ({bounds_str})."
                                     ),
-                                    impact=(
-                                        "Freestanding part is statically unstable and may tip over without a brim or supports. "
-                                        "Widen the Z=0 base footprint, add a support foot under the overhang, or re-orient the part."
-                                    ),
+                                    impact="Tall cantilevered part may tip without a brim, supports, or wider base.",
                                 )
                             )
 
@@ -1371,14 +1150,10 @@ class CadVerifier:
                             category="WARNING",
                             code="UNSUPPORTED_FLOATING_FEATURE",
                             message=(
-                                f"Model has {len(unsupported_floating)} intra-solid feature(s) starting in mid-air with zero support from the layer below "
+                                f"Model has {len(unsupported_floating)} intra-solid feature(s) starting in mid-air "
                                 f"({'; '.join(feat_descs)})."
                             ),
-                            impact=(
-                                "Even though connected to the body at a higher layer, these local Z-minima (such as severed internal cones, "
-                                "un-ramped internal ledges, or hanging bosses) require supports or will sag in the slicer. "
-                                "Add a >= 45 deg bottom support taper/chamfer down to a supporting wall or Z = 0."
-                            ),
+                            impact="Hanging features need slicer supports or a bottom taper/chamfer to print cleanly.",
                         )
                     )
 
@@ -1394,17 +1169,14 @@ class CadVerifier:
                             category="WARNING",
                             code="PERFORATED_UNSUPPORTED_CEILING",
                             message=(
-                                f"Model contains {len(perforated_ceilings)} elevated horizontal ceiling(s) pierced by unsupported mid-air holes "
+                                f"Model contains {len(perforated_ceilings)} elevated horizontal ceiling(s) pierced by holes "
                                 f"({'; '.join(ceil_descs)})."
                             ),
-                            impact=(
-                                "Circular or slotted hole perimeters inside an elevated horizontal bridge cannot anchor cleanly without supports during FDM printing. "
-                                "Orient perforated caps/lids flat outer-face-down on Z = 0 (with cavity/skirt opening upward +Z), or use a continuous >= 45 deg conical interior funnel."
-                            ),
+                            impact="Holes inside elevated flat ceilings need supports unless oriented flat-side-down on Z = 0.",
                         )
                     )
 
-                # 5d. Severe unchamfered overhangs (>60 deg)
+                # 5d. Severe unchamfered overhangs (>60 deg) — ignore narrow bridges and minor patches
                 severe_patches = printability.get("severe_overhang_patches") or []
                 severe_patch_area = sum(
                     float(p.get("area_mm2", 0.0) or 0.0) for p in severe_patches
@@ -1414,74 +1186,55 @@ class CadVerifier:
                     default=0.0,
                 )
                 if severe_patches and (
-                    severe_patch_area >= 50.0
-                    or max_patch_area >= 35.0
-                    or overhang_60 >= 120.0
+                    max_patch_area >= 150.0 or severe_patch_area >= 250.0
                 ):
                     p_strs = [
-                        f"Z={p.get('z_mm')} mm ({p.get('area_mm2')} mm², span={p.get('span_xy_mm')} mm, XY_bounds={p.get('bounds_xy_mm')})"
+                        f"Z={p.get('z_mm')} mm ({p.get('area_mm2')} mm², span={p.get('span_xy_mm')} mm)"
                         for p in severe_patches[:3]
                     ]
-                    patch_detail = f" Major overhang zones: {'; '.join(p_strs)}."
+                    patch_detail = f" Major zones: {'; '.join(p_strs)}."
                     findings.append(
                         Finding(
                             category="WARNING",
                             code="SEVERE_OVERHANG",
                             message=(
-                                f"Model has {overhang_60:.1f} mm² of steep (>60 deg) unsupported overhang area.{patch_detail}"
+                                f"Model has {overhang_60:.1f} mm² of steep (>60 deg) overhang area.{patch_detail}"
                             ),
-                            impact=(
-                                "Horizontal internal roofs, rectangular rail ledges (cube() grooves), stepped lid lips at Z > 0, or wide flat-topped wall slots will sag without supports. "
-                                "Replace 90-deg steps/grooves with 45-deg self-supporting tapers, keep sliding lids flat-bottomed on Z = 0 without raised overhanging lips, or print with slicer supports enabled."
-                            ),
-                            suggestion="Add 45-deg support tapers/chamfers or enable slicer supports for steep overhangs.",
+                            impact="Large steep overhangs require slicer supports, re-orientation, or 45-deg chamfers.",
                         )
                     )
 
-            # 5e. Global & 2D Z-slice local wall thickness checks
-            if surf_area > 0 and volume > 0 and not any(d <= 0.0001 for d in (dim_x, dim_y, dim_z)):
+            # 5e. Local & global thin-wall advisories
+            min_wall_t = printability.get("min_wall_thickness_mm")
+            min_wall_loc = printability.get("min_wall_location") or {}
+            if isinstance(min_wall_t, (int, float)) and min_wall_t < nozzle_dia * MIN_FEATURE_RATIO:
+                loc_z = min_wall_loc.get("z_mm", 0.0)
+                loc_xy = min_wall_loc.get("xy_mm") or [0.0, 0.0]
+                findings.append(
+                    Finding(
+                        category="WARNING",
+                        code="THIN_LOCAL_WALL",
+                        message=(
+                            f"Vertical wall thickness drops to {min_wall_t:.2f} mm at Z = {loc_z} mm, "
+                            f"XY = ({loc_xy[0]}, {loc_xy[1]}) mm (< {nozzle_dia * MIN_FEATURE_RATIO:.2f} mm for a {nozzle_dia:.2f} mm nozzle)."
+                        ),
+                        impact="Very thin walls may be skipped or fragile in FDM slicing unless intentional.",
+                    )
+                )
+            elif (
+                surf_area > 0
+                and volume > 0
+                and not any(d <= 0.0001 for d in (dim_x, dim_y, dim_z))
+                and (not isinstance(min_wall_t, (int, float)) or min_wall_t < nozzle_dia)
+            ):
                 effective_t = 2.0 * volume / surf_area
                 if effective_t < 0.45 * nozzle_dia:
                     findings.append(
                         Finding(
-                            category="CRITICAL",
-                            code="THIN_WALL_SHELL",
-                            message=f"Calculated average mesh wall thickness ({effective_t:.2f} mm) is critically thin for a {nozzle_dia:.2f} mm nozzle.",
-                            impact="Thin shells risk slicing holes and brittle prints.",
-                        )
-                    )
-
-            min_wall_t = printability.get("min_wall_thickness_mm")
-            min_wall_loc = printability.get("min_wall_location") or {}
-            if isinstance(min_wall_t, (int, float)):
-                loc_z = min_wall_loc.get("z_mm", 0.0)
-                loc_xy = min_wall_loc.get("xy_mm") or [0.0, 0.0]
-                if min_wall_t < nozzle_dia * MIN_FEATURE_RATIO:
-                    findings.append(
-                        Finding(
-                            category="CRITICAL",
-                            code="THIN_LOCAL_WALL",
-                            message=(
-                                f"Local wall thickness drops to {min_wall_t:.2f} mm at Z = {loc_z} mm, "
-                                f"XY = ({loc_xy[0]}, {loc_xy[1]}) mm, which is below minimum extrudable width "
-                                f"({nozzle_dia * MIN_FEATURE_RATIO:.2f} mm for a {nozzle_dia:.2f} mm nozzle)."
-                            ),
-                            impact=(
-                                "Slicers drop walls narrower than half the nozzle diameter, creating open holes or severed walls "
-                                "(commonly behind dovetail grooves, bores, or deep cutouts). Reduce cutout depth or increase outer wall dimensions."
-                            ),
-                        )
-                    )
-                elif min_wall_t < nozzle_dia * TWO_PERIMETER_RATIO:
-                    findings.append(
-                        Finding(
                             category="WARNING",
-                            code="SINGLE_PERIMETER_LOCAL_WALL",
-                            message=(
-                                f"Local wall thickness is only {min_wall_t:.2f} mm at Z = {loc_z} mm, "
-                                f"XY = ({loc_xy[0]}, {loc_xy[1]}) mm (< 2 perimeters for a {nozzle_dia:.2f} mm nozzle)."
-                            ),
-                            impact="Thin local walls behind grooves or pockets are fragile; aim for >= 2 perimeters.",
+                            code="THIN_WALL_SHELL",
+                            message=f"Average shell thickness ({effective_t:.2f} mm) is very thin for a {nozzle_dia:.2f} mm nozzle.",
+                            impact="Thin shells may slice poorly or print fragile.",
                         )
                     )
 

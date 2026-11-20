@@ -62,7 +62,6 @@ from agent.print_advisor import (
 )
 from agent.prompt import (
     NUDGE_CAD_FIX_REQUIRED,
-    NUDGE_CAD_WARNING_FIX,
     NUDGE_REASONING_ONLY_PENDING_CAD,
     NUDGE_REASONING_ONLY_READY,
     NUDGE_TRUNCATED_REASONING_PENDING_CAD,
@@ -154,23 +153,24 @@ class ProjectTools:
         self.python.stop()
 
 
-def _synthetic_user(content: str) -> dict[str, object]:
+def _synthetic_user(content: str, *, continuation: bool = False) -> dict[str, object]:
     """Build a ``role: user`` message flagged as agent-generated.
 
-    The agent loop occasionally appends a ``role: user`` reminder to nudge the
-    LLM (e.g. "Call cad_build now.") without losing the
-    user-role framing the provider expects. The ``synthetic`` flag is the
-    durable marker for that provenance:
-
-    - Persisted in ``conversation.jsonl`` alongside every other entry so the
-      prompt prefix — including the cache-stable seed of provider-side
-      request caches — remains stable across turns.
-    - Filtered out by ``app.py:project_history`` (drops ``synthetic: true``
-      items) so the History view never surfaces internal nudges to the user;
-      ``ConversationStore.load`` independently filters by role for prompt
-      construction.
+    The ``synthetic`` flag hides internal reminders from the History UI;
+    ``continuation=True`` marks truncation / reasoning-only recovery turns so
+    provider adapters reliably clamp thinking without brittle string matching.
     """
-    return {"role": "user", "content": content, "synthetic": True}
+    msg: dict[str, object] = {"role": "user", "content": content, "synthetic": True}
+    if continuation:
+        msg["continuation"] = True
+    return msg
+
+
+def _bound_reasoning(text: str, limit: int) -> str:
+    """Keep the trailing ``limit`` characters of an oversized reasoning block."""
+    if len(text) <= limit:
+        return text
+    return "...[earlier reasoning truncated]...\n" + text[-limit:]
 
 
 def _trailing_tool_batch(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -251,9 +251,6 @@ class _TurnOutcome(Enum):
     FINAL_VERIFICATION_MISSING = "final_verification_missing"
 
 
-from agent.tools.cad_verifier import PHYSICAL_WARNING_CODES
-
-
 @dataclass
 class _RunState:
     """Mutable per-run state shared between ``_run`` and ``_run_turn``."""
@@ -268,8 +265,6 @@ class _RunState:
     preview_id: str | None = None
     cad_error: str | None = None
     cad_fix_required: bool = True
-    cad_warning_fix_required: bool = False
-    warning_nudge_count: int = 0
     any_tool_used: bool = False
     model_mutated: bool = False
     nudged_cad: bool = False
@@ -300,6 +295,7 @@ class _RunState:
     settings: Settings | None = None
     export_3mf: bool = False
     export_3mf_retries: int = 0
+    completed: bool = False
     stop_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -760,6 +756,8 @@ class AgentRunner:
                     continue
                 # Non-CONTINUE is terminal; the helper already published
                 # the diagnostic and finalised ``state.messages``.
+                if outcome is _TurnOutcome.COMPLETED:
+                    state.completed = True
                 return
             # Outer loop exhausted without a terminal outcome.
             self._handle_tool_limit_reached(state)
@@ -1053,7 +1051,7 @@ class AgentRunner:
                     "role": "assistant",
                     "content": stored_content,
                 }
-                turn_reasoning = (trunc_err.reasoning_text or "").strip()
+                turn_reasoning = _bound_reasoning((trunc_err.reasoning_text or "").strip(), 4000)
                 if turn_reasoning and (
                     not state.run_reasonings
                     or state.run_reasonings[-1] != turn_reasoning
@@ -1065,16 +1063,12 @@ class AgentRunner:
                     if combined_reasoning and combined_reasoning.strip() != published_text:
                         published_reasoning = combined_reasoning
                 stored_reasoning = (
-                    published_reasoning if has_real_prose else turn_reasoning
+                    _bound_reasoning(published_reasoning, 4000)
+                    if has_real_prose
+                    else turn_reasoning
                 )
                 if stored_reasoning:
-                    if len(stored_reasoning) > 4000:
-                        partial_msg["reasoning"] = (
-                            "...[earlier reasoning truncated]...\n"
-                            + stored_reasoning[-4000:]
-                        )
-                    else:
-                        partial_msg["reasoning"] = stored_reasoning
+                    partial_msg["reasoning"] = stored_reasoning
                 self.publish(
                     "agent_stream_end",
                     {
@@ -1103,7 +1097,7 @@ class AgentRunner:
                         if cad_pending
                         else NUDGE_TRUNCATED_REASONING_READY
                     )
-                continuation_nudge = _synthetic_user(nudge_text)
+                continuation_nudge = _synthetic_user(nudge_text, continuation=True)
                 state.messages.append(continuation_nudge)
                 ConversationStore.append(state.project_dir, continuation_nudge)
                 self.publish(
@@ -1185,11 +1179,14 @@ class AgentRunner:
                     state.truncation_continuations += 1
                     state.total_truncation_continuations += 1
                     state.last_turn_was_continuation = True
+                    bounded_turn_r = _bound_reasoning(turn_reasoning, 4000)
                     if (
                         not state.run_reasonings
-                        or state.run_reasonings[-1] != turn_reasoning
+                        or state.run_reasonings[-1] != bounded_turn_r
                     ):
-                        state.run_reasonings.append(turn_reasoning)
+                        state.run_reasonings.append(bounded_turn_r)
+                    if isinstance(assistant_message.get("reasoning"), str):
+                        assistant_message["reasoning"] = bounded_turn_r
                     assistant_message["content"] = ""
                     assistant_message["synthetic"] = True
                     self._append_message(
@@ -1201,7 +1198,8 @@ class AgentRunner:
                     continuation_nudge = _synthetic_user(
                         NUDGE_REASONING_ONLY_PENDING_CAD
                         if cad_pending
-                        else NUDGE_REASONING_ONLY_READY
+                        else NUDGE_REASONING_ONLY_READY,
+                        continuation=True,
                     )
                     state.messages.append(continuation_nudge)
                     self._append_message(state.project_dir, continuation_nudge)
@@ -1276,16 +1274,7 @@ class AgentRunner:
             return False
         if not state.preview_id:
             return not state.cad_error and state.cad_nudge_count < 2
-        if state.cad_fix_required and state.verification_nudge_count < 2:
-            return True
-        run_settings = state.settings or self.settings
-        limit = run_settings.agent_tool_call_limit
-        remaining_budget = max(0, limit - state.tool_call_turn)
-        return bool(
-            state.cad_warning_fix_required
-            and state.warning_nudge_count < 1
-            and remaining_budget >= 2
-        )
+        return bool(state.cad_fix_required and state.verification_nudge_count < 2)
 
     def _publish_assistant_turn(
         self,
@@ -1331,6 +1320,7 @@ class AgentRunner:
                     combined_reasoning = "\n\n".join(state.run_reasonings)
                     if combined_reasoning and combined_reasoning.strip() != raw_text:
                         published_reasoning = combined_reasoning
+                        assistant_message["reasoning"] = _bound_reasoning(combined_reasoning, 12000)
                 self.publish(
                     "agent_stream_end",
                     {
@@ -1344,12 +1334,7 @@ class AgentRunner:
                         "continuing": False,
                     },
                 )
-                stored_invalid = (
-                    {**assistant_message, "reasoning": published_reasoning}
-                    if published_reasoning and assistant_message.get("reasoning") != published_reasoning
-                    else assistant_message
-                )
-                self._append_message(state.project_dir, stored_invalid)
+                self._append_message(state.project_dir, assistant_message)
                 state.run_reasonings.clear()
             else:
                 self.publish(
@@ -1376,7 +1361,7 @@ class AgentRunner:
                 if combined_reasoning and combined_reasoning.strip() != content_text:
                     published_reasoning = combined_reasoning
                     if not has_tools:
-                        assistant_message["reasoning"] = combined_reasoning
+                        assistant_message["reasoning"] = _bound_reasoning(combined_reasoning, 12000)
             self.publish(
                 "agent_stream_end",
                 {
@@ -1388,12 +1373,9 @@ class AgentRunner:
                     "has_tools": has_tools,
                 },
             )
-            stored_message = (
-                {**assistant_message, "reasoning": published_reasoning}
-                if published_reasoning and assistant_message.get("reasoning") != published_reasoning
-                else assistant_message
-            )
-            self._append_message(state.project_dir, stored_message)
+            # Keep on-disk conversation.jsonl identical to in-memory state.messages:
+            # never overwrite a tool-call turn's reasoning with concatenated prior turns.
+            self._append_message(state.project_dir, assistant_message)
             if has_tools:
                 state.run_reasonings.clear()
         state.messages.append(assistant_message)
@@ -1490,21 +1472,6 @@ class AgentRunner:
             )
             self._publish_terminal_failure(state.project, run_id=state.run_id)
             return _TurnOutcome.FINAL_VERIFICATION_MISSING
-        run_settings = state.settings or self.settings
-        limit = run_settings.agent_tool_call_limit
-        remaining_budget = max(0, limit - state.tool_call_turn)
-        if (
-            state.model_mutated
-            and state.cad_warning_fix_required
-            and state.warning_nudge_count < 1
-            and remaining_budget >= 2
-        ):
-            state.warning_nudge_count += 1
-            state.last_turn_was_continuation = True
-            reminder = _synthetic_user(NUDGE_CAD_WARNING_FIX)
-            state.messages.append(reminder)
-            self._append_message(state.project_dir, reminder)
-            return _TurnOutcome.CONTINUE
         self._complete(
             state.project,
             content,
@@ -1778,8 +1745,6 @@ class AgentRunner:
                 if is_model_mutation(tool_name):
                     if self._tool_call_succeeded(call.get("id", ""), state.messages):
                         state.model_mutated = True
-                        state.cad_warning_fix_required = False
-                        state.warning_nudge_count = 0
                         if state.cad_nudge_count < 2:
                             state.nudged_cad = False
                         if state.verification_nudge_count < 2:
@@ -1788,33 +1753,6 @@ class AgentRunner:
                         mutation_failed_in_wave = True
                 elif is_cad_build(tool_name):
                     state.nudged_cad = False
-                    tool_msg = next(
-                        (
-                            m
-                            for m in reversed(state.messages)
-                            if m.get("tool_call_id") == call.get("id")
-                        ),
-                        None,
-                    )
-                    if tool_msg:
-                        payload = _tool_payload(tool_msg)
-                        if isinstance(payload, dict):
-                            verif = payload.get("verification")
-                            if isinstance(verif, dict):
-                                status = verif.get("status")
-                                findings = verif.get("findings") or []
-                                has_physical_warning = (
-                                    status == "WARNING"
-                                    and any(
-                                        isinstance(f, dict)
-                                        and f.get("category") == "WARNING"
-                                        and f.get("code") in PHYSICAL_WARNING_CODES
-                                        for f in findings
-                                    )
-                                )
-                                state.cad_warning_fix_required = has_physical_warning
-                                if not has_physical_warning:
-                                    state.warning_nudge_count = 0
                     # Circuit-breaker for repeated CAD build or verification failures.
                     # Consecutive failure count resets on a clean, verified build,
                     # while per-signature counts persist across the turn to catch
@@ -1987,11 +1925,11 @@ class AgentRunner:
 
         if state.messages and state.messages[-1].get("role") == "user":
             return
-        warn_threshold = 5 if limit >= 15 else max(1, limit // 3)
+        warn_threshold = 3 if limit >= 10 else max(1, limit // 3)
         if 1 <= remaining <= warn_threshold and not state.budget_warning_sent:
             state.budget_warning_sent = True
             text = format_budget_warning_nudge(remaining, MODEL_FILENAME)
-        elif state.consecutive_readonly_turns >= 2 and not state.calculation_warning_sent:
+        elif state.consecutive_readonly_turns >= 3 and not state.calculation_warning_sent:
             state.calculation_warning_sent = True
             text = format_calculation_limit_nudge(
                 state.consecutive_readonly_turns, remaining, MODEL_FILENAME
@@ -2218,7 +2156,9 @@ class AgentRunner:
                         outcome = "USER_STOP"
                     elif state.cad_error:
                         outcome = "CAD_ERROR"
-                    elif not state.cad_fix_required and state.preview_id:
+                    elif (not state.cad_fix_required and state.preview_id) or (
+                        state.completed and not state.model_mutated
+                    ):
                         outcome = "SUCCESS"
                     elif state.model_mutated and not state.preview_id:
                         outcome = "DRAWING_NOT_CREATED"
@@ -2579,8 +2519,8 @@ class AgentRunner:
         context_limit = resolve_context_limit(eff_settings, allow_network=False)
         usage_payload: dict[str, Any] = {
             "project": project,
-            "prompt_tokens": usage.get("prompt_tokens"),
-            "completion_tokens": usage.get("completion_tokens"),
+            "prompt_tokens": p_val,
+            "completion_tokens": c_val,
             "cached_tokens": cached_tokens,
             "cache_write_tokens": summary["cache_write_tokens"],
             "cache_hit_rate": summary["cache_hit_rate"],

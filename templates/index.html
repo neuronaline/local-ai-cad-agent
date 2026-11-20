@@ -24,9 +24,21 @@
             <span id="connection-status" class="connection-status" role="status" aria-label="Connecting" title="Connecting…"></span>
           </div>
           <div class="header-right">
-            <div id="balance-pill" class="balance-pill" hidden title="Provider credit balance">
-              <span class="balance-dot"></span>
-              <span id="balance-amount" class="balance-amount"></span>
+            <div class="balance-wrap">
+              <button id="balance-pill" type="button" class="balance-pill" hidden aria-expanded="false" aria-haspopup="true" title="Provider balance &amp; spending">
+                <span class="balance-dot"></span>
+                <span id="balance-amount" class="balance-amount"></span>
+              </button>
+              <div id="balance-popover" class="balance-popover" hidden role="dialog" aria-label="Provider Balance &amp; Spending">
+                <div class="popover-header">
+                  <strong id="balance-popover-title">Provider Balance</strong>
+                  <div class="popover-actions">
+                    <button type="button" id="balance-refresh-btn" class="quiet icon-only balance-refresh-btn" title="Refresh balance" aria-label="Refresh balance">↻</button>
+                    <button type="button" id="balance-close" class="quiet icon-only" title="Close" aria-label="Close">✕</button>
+                  </div>
+                </div>
+                <div id="balance-popover-body" class="popover-body"></div>
+              </div>
             </div>
           </div>
         </header>

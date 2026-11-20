@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -55,14 +56,23 @@ _MANIFOLD_SUPPORTED: bool | None = None
 _TOOLCHAIN_ID: str | None = None
 
 
+def _openscad_bin() -> str:
+    """Resolve OpenSCAD in sandbox PATH order: venv bin, host PATH, then repo .venv/bin."""
+    venv_bin = Path(sys.prefix) / "bin" / "openscad"
+    if os.access(venv_bin, os.X_OK):
+        return str(venv_bin)
+    repo_bin = Path(__file__).resolve().parents[2] / ".venv" / "bin" / "openscad"
+    return shutil.which("openscad") or (str(repo_bin) if os.access(repo_bin, os.X_OK) else "openscad")
+
+
 def _supports_manifold() -> bool:
-    """Return True if the host OpenSCAD installation supports the fast Manifold CSG engine."""
+    """Return True if the resolved OpenSCAD installation supports the fast Manifold CSG engine."""
     global _MANIFOLD_SUPPORTED
     if _MANIFOLD_SUPPORTED is not None:
         return _MANIFOLD_SUPPORTED
     try:
         proc = subprocess.run(
-            ["openscad", "--help"],
+            [_openscad_bin(), "--help"],
             capture_output=True,
             text=True,
             timeout=2,
@@ -76,14 +86,14 @@ def _supports_manifold() -> bool:
 
 
 def _toolchain_id() -> str:
-    """Return a stable fingerprint of the host OpenSCAD version, CSG backend, and bundled BOSL2."""
+    """Return a stable fingerprint of the resolved OpenSCAD version, CSG backend, and bundled BOSL2."""
     global _TOOLCHAIN_ID
     if _TOOLCHAIN_ID is not None:
         return _TOOLCHAIN_ID
     version_out = "unknown"
     try:
         proc = subprocess.run(
-            ["openscad", "--version"],
+            [_openscad_bin(), "--version"],
             capture_output=True,
             text=True,
             timeout=2,
