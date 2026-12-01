@@ -1,8 +1,9 @@
-"""Deterministic CAD verification tool for OpenSCAD code and STL mesh topology.
+"""Deterministic CAD verification engine for OpenSCAD code and STL mesh topology.
 
 Performs rule-based, non-speculative static analysis of OpenSCAD code and
 exact mathematical mesh topology validation without hallucination or fuzzy guessing.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -10,45 +11,21 @@ import json
 import math
 import re
 import threading
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from agent.llm_base import RequestCancelled
 from agent.print_advisor import parse_nozzle_spec, parse_printer_spec
 from agent.revisions import MODEL_FILENAME, model_is_built
-from agent.tools.bosl2_index import lookup_bosl2_hints
-from agent.tools.cad_scripts.renderer import load_stl
-from agent.tools.cad_scripts.runner import mesh_metrics
-from agent.tools.file_tool import OpenScadPreflight
-from agent.tools.tool_events import publish_tool_phase
-
-
-@dataclass(frozen=True)
-class Finding:
-    category: str  # "CRITICAL", "WARNING", "INFO"
-    code: str
-    message: str
-    line: int | None = None
-    impact: str | None = None
-    suggestion: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "category": self.category,
-            "code": self.code,
-            "message": self.message,
-        }
-        if self.line is not None:
-            result["line"] = self.line
-        if self.impact is not None:
-            result["impact"] = self.impact
-        if self.suggestion is not None:
-            result["suggestion"] = self.suggestion
-        return result
-
-
-_clean_code_preserve_lines = OpenScadPreflight.clean_code_preserve_lines
+from cad_verification.models import (
+    MIN_FEATURE_RATIO,
+    MIN_LAYER_HEIGHT_MM,
+    ZERO_BED_CONTACT_MIN_VOL_MM3,
+    ZERO_BED_CONTACT_MM2,
+    Finding,
+    build_verification_envelope,
+)
+from cad_verification.preflight import OpenScadPreflight
 
 # Lowercased BOSL2 modules/functions/constants whose "Ignoring unknown ..." compiler
 # warnings indicate a missing BOSL2 include (matched exactly, not as substrings).
@@ -63,41 +40,21 @@ _BOSL2_HINT_SYMBOLS: frozenset[str] = frozenset({
     "pco1881_neck", "pco1881_cap",
 })
 
-MIN_FEATURE_RATIO = 0.50
-MIN_LAYER_HEIGHT_MM = 0.08
-ZERO_BED_CONTACT_MM2 = 0.50
-ZERO_BED_CONTACT_MIN_VOL_MM3 = 100.0
-
-PHYSICAL_WARNING_CODES: frozenset[str] = frozenset({
-    "FLOATING_DISCONNECTED_SOLID",
-    "ZERO_BED_CONTACT",
-    "SEVERE_OVERHANG",
-    "PERFORATED_UNSUPPORTED_CEILING",
-    "UNSUPPORTED_FLOATING_FEATURE",
-    "UNSTABLE_CENTER_OF_MASS",
-    "THIN_LOCAL_WALL",
-    "THIN_WALL_SHELL",
-    "THIN_BOUNDING_DIMENSION",
-    "BUILD_VOLUME_EXCEEDED",
-    "INVERTED_NORMALS",
-    "TRAPPED_INTERNAL_CAVITY",
+_BOOLEAN_BUILTINS: frozenset[str] = frozenset({
+    "is_undef",
+    "is_num",
+    "is_string",
+    "is_bool",
+    "is_list",
+    "is_function",
 })
 
-
-def verification_passed(verification: object) -> bool:
-    """Return True only when a verification envelope exists and has no CRITICAL findings."""
-    return isinstance(verification, dict) and verification.get("status") in {"PASSED", "WARNING"}
+_REQUIRED_METRIC_KEYS = ("dimensions_mm", "volume_mm3", "boundary_edges", "components")
 
 
-def _strip_comments_preserve_lines(code: str) -> str:
-    """Strip line and block comments while preserving string literals and line numbers."""
-    def _repl(match: re.Match) -> str:
-        s = match.group(0)
-        if s.startswith('"'):
-            return s
-        return "\n" * s.count("\n")
-
-    return re.sub(r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*', _repl, code, flags=re.DOTALL)
+def _has_required_metrics(metrics: Any) -> bool:
+    """Return True when ``metrics`` is a dict containing all core mesh metric fields."""
+    return isinstance(metrics, dict) and all(k in metrics for k in _REQUIRED_METRIC_KEYS)
 
 
 def _detect_multi_part_intent(code: str) -> tuple[bool, bool, str | None]:
@@ -106,8 +63,8 @@ def _detect_multi_part_intent(code: str) -> tuple[bool, bool, str | None]:
     Returns:
         (multi_part_intent: bool, is_assembly: bool, mode_name: str | None)
     """
-    clean_code = _strip_comments_preserve_lines(code)
-    top_scope = CadVerifier._extract_lexical_scopes(clean_code)[0][1]
+    clean_code = OpenScadPreflight.strip_comments_preserve_lines(code, strip_strings=False)
+    top_scope = CadVerifier._extract_lexical_scopes(clean_code, skip_strings=True)[0][1]
     param_matches = re.finditer(
         r"^[ \t]*([a-zA-Z_][a-zA-Z0-9_]*)[ \t]*=[ \t]*[\"\']?([A-Za-z0-9_]+)[\"\']?[ \t]*;",
         top_scope,
@@ -141,10 +98,12 @@ def _detect_multi_part_intent(code: str) -> tuple[bool, bool, str | None]:
                 "PRINT_LAYOUT",
             ):
                 return True, False, m.group(2)
-            return False, False, None
+            if param_name == "PLATE" and param_val in ("TRUE", "1"):
+                return True, False, "plate"
+            continue
         if param_name in ("ASSEMBLY", "IS_ASSEMBLY", "EXPLODED") and param_val in ("TRUE", "1"):
             return True, True, "assembly"
-        if param_name in ("MULTI_PART", "PRINT_BED", "PLATE_LAYOUT", "PRINT_PLATE", "PLATE") and param_val in (
+        if param_name in ("MULTI_PART", "PRINT_BED", "PLATE_LAYOUT", "PRINT_PLATE") and param_val in (
             "TRUE",
             "1",
         ):
@@ -195,6 +154,9 @@ class CadVerifier:
 
     def _publish_status(self, status: str, message: str) -> None:
         if self._publish:
+            # Lazy import keeps cad_verification acyclic with agent.tools.__init__ -> cad_tool.
+            from agent.tools.tool_events import publish_tool_phase
+
             publish_tool_phase(
                 self._publish,
                 project=self.project_dir.name,
@@ -203,6 +165,17 @@ class CadVerifier:
                 status=status,
                 message=message,
             )
+
+    def _is_preview_fresh(self, explicit_model_code: bool, normalized_code: str) -> bool:
+        """Return True when ``.cad_metrics.json`` matches the model source being verified."""
+        if not explicit_model_code:
+            return model_is_built(self.project_dir)
+        expected_sha = hashlib.sha256(normalized_code.encode("utf-8")).hexdigest()
+        try:
+            cached = json.loads((self.project_dir / ".cad_metrics.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return False
+        return isinstance(cached, dict) and cached.get("model_sha256") == expected_sha
 
     def verify(
         self,
@@ -214,6 +187,7 @@ class CadVerifier:
         self._check_cancelled()
         self._publish_status("verifying", "Running deterministic CAD verification…")
 
+        explicit_model_code = model_code is not None
         if model_code is None:
             model_path = self.project_dir / MODEL_FILENAME
             if not model_path.is_file():
@@ -223,25 +197,27 @@ class CadVerifier:
                     message=f"{MODEL_FILENAME} does not exist.",
                     impact="Cannot verify a missing model file.",
                 )
-                return self._build_envelope(
+                return build_verification_envelope(
                     findings=[finding],
                     code_integrity={"exists": False},
                     mesh_integrity={"exists": False},
                 )
             model_code = model_path.read_text(encoding="utf-8", errors="replace")
 
-        code_findings, code_meta = self._verify_code(model_code)
+        normalized_code = OpenScadPreflight.normalize_newlines(model_code)
+        code_findings, code_meta = self._verify_code(normalized_code)
         self._check_cancelled()
 
+        valid_precomputed = precomputed_metrics if _has_required_metrics(precomputed_metrics) else None
         preview_path = self.project_dir / "preview.stl"
         build_findings: list[Finding] = []
         is_stale = False
 
         if (
-            precomputed_metrics is None
+            valid_precomputed is None
             and preview_path.is_file()
             and preview_path.stat().st_size > 0
-            and not model_is_built(self.project_dir)
+            and not self._is_preview_fresh(explicit_model_code, normalized_code)
         ):
             is_stale = True
             build_findings.append(
@@ -260,26 +236,44 @@ class CadVerifier:
             mesh_findings, mesh_meta = self._verify_mesh(
                 preview_path,
                 is_assembly=bool(code_meta.get("is_assembly")),
-                precomputed_metrics=precomputed_metrics,
-                model_code=model_code,
+                precomputed_metrics=valid_precomputed,
+                model_code=normalized_code,
             )
 
         all_findings = code_findings + build_findings + mesh_findings
-        return self._build_envelope(all_findings, code_meta, mesh_meta)
+        return build_verification_envelope(all_findings, code_meta, mesh_meta)
 
     @staticmethod
-    def _extract_lexical_scopes(clean_code: str) -> list[tuple[int, str]]:
+    def _extract_lexical_scopes(
+        clean_code: str,
+        *,
+        skip_strings: bool = False,
+    ) -> list[tuple[int, str]]:
         """Partition OpenSCAD code into independent lexical scopes (top-level and per-module).
 
         Returns a list of ``(base_offset, scope_text)`` pairs where nested ``module`` bodies
-        are blanked out (preserving newlines and character offsets) inside the outer scope so
-        variables in later independent modules never trigger false-positive cross-module
-        shadowing alerts.
+        are blanked out (preserving newlines and character offsets) inside every outer scope so
+        variables in separate or nested modules never trigger false-positive cross-scope alerts.
         """
-        scopes: list[tuple[int, str]] = []
-        top_chars = list(clean_code)
+        string_ranges: list[tuple[int, int]] = []
+        if skip_strings:
+            s_idx = 0
+            code_len = len(clean_code)
+            while s_idx < code_len:
+                if clean_code[s_idx] == '"':
+                    s_end = OpenScadPreflight._skip_string_literal(clean_code, s_idx)
+                    string_ranges.append((s_idx, s_end))
+                    s_idx = s_end
+                else:
+                    s_idx += 1
+
+        module_spans: list[tuple[int, int, int, int]] = []
         for mod_m in re.finditer(r"\bmodule\s+[A-Za-z_][A-Za-z0-9_]*\s*\(", clean_code):
-            p_end = OpenScadPreflight._consume_balanced_parens(clean_code, mod_m.end())
+            if string_ranges and any(s <= mod_m.start() < e for s, e in string_ranges):
+                continue
+            p_end = OpenScadPreflight._consume_balanced_parens(
+                clean_code, mod_m.end(), skip_strings=skip_strings
+            )
             if p_end is None:
                 continue
             idx = p_end
@@ -287,28 +281,32 @@ class CadVerifier:
                 idx += 1
             if idx >= len(clean_code) or clean_code[idx] != "{":
                 continue
-            b_start = idx
-            b_depth = 1
-            b_end = b_start + 1
-            while b_end < len(clean_code) and b_depth > 0:
-                if clean_code[b_end] == "{":
-                    b_depth += 1
-                elif clean_code[b_end] == "}":
-                    b_depth -= 1
-                b_end += 1
-            if b_depth == 0:
-                scopes.append((b_start + 1, clean_code[b_start + 1 : b_end - 1]))
-                for k in range(mod_m.start(), b_end):
-                    if top_chars[k] != "\n":
-                        top_chars[k] = " "
-        scopes.insert(0, (0, "".join(top_chars)))
+            b_end = OpenScadPreflight._consume_balanced_braces(
+                clean_code, idx, skip_strings=skip_strings
+            )
+            if b_end is not None:
+                module_spans.append((mod_m.start(), idx + 1, b_end - 1, b_end))
+
+        def _blank_nested_modules(region_start: int, region_end: int) -> str:
+            chars = list(clean_code[region_start:region_end])
+            for m_start, _b_start, _b_end, m_end in module_spans:
+                if region_start <= m_start and m_end <= region_end:
+                    for k in range(m_start - region_start, m_end - region_start):
+                        if chars[k] != "\n":
+                            chars[k] = " "
+            return "".join(chars)
+
+        scopes: list[tuple[int, str]] = [(0, _blank_nested_modules(0, len(clean_code)))]
+        for _m_start, b_start, b_end, _m_end in module_spans:
+            scopes.append((b_start, _blank_nested_modules(b_start, b_end)))
         return scopes
 
     def _verify_code(self, code: str) -> tuple[list[Finding], dict[str, Any]]:
         findings: list[Finding] = []
+        normalized = OpenScadPreflight.normalize_newlines(code)
 
-        # 1. Delimiter & Syntax checking
-        delimiter_err = OpenScadPreflight.check_delimiters(code)
+        # 1. Delimiter & syntax checking
+        delimiter_err = OpenScadPreflight.check_delimiters(normalized)
         syntax_error = bool(delimiter_err)
         if delimiter_err:
             err_code, err_msg, lineno = delimiter_err
@@ -323,7 +321,8 @@ class CadVerifier:
             )
 
         # 2. Python syntax checks via centralized OpenScadPreflight
-        clean_code = _clean_code_preserve_lines(code)
+        clean_code = OpenScadPreflight.clean_code_preserve_lines(normalized)
+        stmt_clean_code = OpenScadPreflight.blank_include_directives(clean_code)
         for line_num, kw, impact in OpenScadPreflight.check_python_syntax(clean_code):
             findings.append(
                 Finding(
@@ -336,8 +335,8 @@ class CadVerifier:
             )
             syntax_error = True
 
+        # 3. Unconditional 3D minkowski wrappers (CRITICAL) vs bare minkowski() (WARNING)
         for line_num, line in enumerate(clean_code.splitlines(), start=1):
-            # 3. Unconditional 3D minkowski wrappers (CRITICAL) vs bare minkowski() (WARNING)
             wrap_m = OpenScadPreflight.MINKOWSKI_3D_WRAPPER_PATTERN.search(line)
             if wrap_m:
                 fn_name = wrap_m.group(1)
@@ -363,7 +362,7 @@ class CadVerifier:
                     )
                 )
 
-        # 5. 3D primitives directly inside 2D extrusions
+        # 4. 3D primitives directly inside 2D extrusions
         for line_num, ext_name, prim_name in OpenScadPreflight.check_extrusion_children(clean_code):
             findings.append(
                 Finding(
@@ -375,20 +374,17 @@ class CadVerifier:
                 )
             )
 
-        # 5b. Unsafe include/use paths, BOSL2 include checks, and extreme slice/facet counts
-        for inc_m in re.finditer(r"(?:include|use)\s*<([^>]+)>", clean_code):
-            inc_path = inc_m.group(1).strip()
-            if inc_path.startswith("/") or ".." in inc_path or "\\" in inc_path:
-                line_num = clean_code[: inc_m.start()].count("\n") + 1
-                findings.append(
-                    Finding(
-                        category="CRITICAL",
-                        code="PREFLIGHT_BLOCKED",
-                        message=f"Unsafe include/use path '{inc_path}' at line {line_num}.",
-                        line=line_num,
-                        impact="Path must be relative and cannot escape the project directory.",
-                    )
+        # 5. Unsafe include/use paths, BOSL2 include checks, and extreme slice counts
+        for line_num, inc_path in OpenScadPreflight.check_unsafe_includes(clean_code):
+            findings.append(
+                Finding(
+                    category="CRITICAL",
+                    code="PREFLIGHT_BLOCKED",
+                    message=f"Unsafe include/use path '{inc_path}' at line {line_num}.",
+                    line=line_num,
+                    impact="Path must be relative and cannot escape the project directory.",
                 )
+            )
 
         uses_bosl2 = re.search(r"\binclude\s*<\s*BOSL2/", clean_code) is not None
         for kind, line_num, detail in OpenScadPreflight.check_bosl2_imports(clean_code):
@@ -426,51 +422,41 @@ class CadVerifier:
                     )
                 )
 
-        for sl_m in re.finditer(r"\bslices\s*=\s*([0-9]+)", clean_code):
-            sl_val = int(sl_m.group(1))
-            line_num = clean_code[: sl_m.start()].count("\n") + 1
-            if sl_val > 500:
+        for severity, line_num, sl_val in OpenScadPreflight.check_slice_limits(clean_code):
+            if severity == "block":
                 findings.append(
                     Finding(
                         category="CRITICAL",
                         code="PREFLIGHT_BLOCKED",
-                        message=f"Excessive extrusion slices = {sl_val} (> 500) at line {line_num}.",
+                        message=f"Excessive extrusion slices = {sl_val} (> {OpenScadPreflight.MAX_SLICES_HARD}) at line {line_num}.",
                         line=line_num,
                         impact="Exceeds maximum safe slice limit and stalls OpenSCAD compilation.",
                     )
                 )
-            elif sl_val > 300:
+            else:
                 findings.append(
                     Finding(
                         category="WARNING",
                         code="EXCESSIVE_SLICES",
-                        message=f"High extrusion slices = {sl_val} (> 300) at line {line_num}.",
+                        message=f"High extrusion slices = {sl_val} (> {OpenScadPreflight.MAX_SLICES_WARN}) at line {line_num}.",
                         line=line_num,
                         impact="High slice counts may slow down CSG compilation.",
                     )
                 )
 
-        # Active scene modifiers
-        # In OpenSCAD, '!', '*', and '%' modifiers prefix a module or primitive instantiation at statement
+        # 6. Active scene modifiers ('!' root isolate and '*' disable)
+        # In OpenSCAD, '!' and '*' prefix a module or primitive instantiation at statement
         # boundaries (start of file or after ';', '{', or '}'). Operators in multi-line expressions
         # ('total_height = a\n    * b;') or comparisons ('!=', '*=') are not scene modifiers.
-        _BOOLEAN_BUILTINS = {
-            "is_undef",
-            "is_num",
-            "is_string",
-            "is_bool",
-            "is_list",
-            "is_function",
-        }
         for mod_m in re.finditer(
-            r"(?:^|(?<=[;{}]))\s*([!*%])(?!=)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*[\(\{]",
-            clean_code,
+            r"(?:^|(?<=[;{}]))\s*([!*])(?!=)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*[\(\{]",
+            stmt_clean_code,
         ):
             mod_char = mod_m.group(1)
             target = mod_m.group(2)
             if mod_char == "!" and target in _BOOLEAN_BUILTINS:
                 continue
-            line_num = clean_code[: mod_m.start(1)].count("\n") + 1
+            line_num = stmt_clean_code[: mod_m.start(1)].count("\n") + 1
             if mod_char == "!":
                 findings.append(
                     Finding(
@@ -481,7 +467,7 @@ class CadVerifier:
                         impact="OpenSCAD isolates this element and omits the rest of the scene from the STL export.",
                     )
                 )
-            elif mod_char == "*":
+            else:
                 findings.append(
                     Finding(
                         category="WARNING",
@@ -492,7 +478,7 @@ class CadVerifier:
                     )
                 )
 
-        # 4. Degree-to-radian trig conversions
+        # 7. Degree-to-radian trig conversions
         for line_num, trig_fn in OpenScadPreflight.check_radian_trig(clean_code):
             findings.append(
                 Finding(
@@ -504,8 +490,10 @@ class CadVerifier:
                 )
             )
 
-        # 6. Lexical Scope Block Reassignment Detection (per enclosing scope)
-        for base_offset, scope_code in self._extract_lexical_scopes(clean_code):
+        # 8. Lexical scope block reassignment detection (per enclosing scope)
+        assign_pat = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)")
+        shadow_hits: dict[tuple[str, int], tuple[int, str]] = {}
+        for base_offset, scope_code in self._extract_lexical_scopes(stmt_clean_code):
             scope_vars: set[str] = set()
             b_d = 0
             p_d = 0
@@ -536,14 +524,12 @@ class CadVerifier:
                         stmt_ready = True
                 elif not ch.isspace():
                     if b_d == 0 and p_d == 0 and k_d == 0 and stmt_ready:
-                        assign_m = re.match(
-                            r"([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", scope_code[i:]
-                        )
+                        assign_m = assign_pat.match(scope_code, i)
                         if assign_m:
                             var = assign_m.group(1)
-                            if not var.startswith("$") and var not in ("EPS", "eps", "epsilon"):
+                            if var not in ("EPS", "eps", "epsilon"):
                                 scope_vars.add(var)
-                            i += assign_m.end() - 1
+                            i = assign_m.end() - 1
                     stmt_ready = False
                 i += 1
 
@@ -552,33 +538,22 @@ class CadVerifier:
 
             for block_m in re.finditer(r"\b(if|for)\s*\(", scope_code):
                 block_kind = block_m.group(1)
-                p_depth = 1
-                p_idx = block_m.end()
-                while p_idx < len(scope_code) and p_depth > 0:
-                    if scope_code[p_idx] == "(":
-                        p_depth += 1
-                    elif scope_code[p_idx] == ")":
-                        p_depth -= 1
-                    p_idx += 1
-                if p_depth != 0:
+                p_idx = OpenScadPreflight._consume_balanced_parens(scope_code, block_m.end())
+                if p_idx is None:
                     continue
                 while p_idx < len(scope_code) and scope_code[p_idx].isspace():
                     p_idx += 1
                 if p_idx >= len(scope_code) or scope_code[p_idx] != "{":
                     continue
                 start_idx = p_idx
-                b_depth = 1
-                cur_idx = start_idx + 1
-                while cur_idx < len(scope_code) and b_depth > 0:
-                    if scope_code[cur_idx] == "{":
-                        b_depth += 1
-                    elif scope_code[cur_idx] == "}":
-                        b_depth -= 1
-                    cur_idx += 1
+                cur_idx = OpenScadPreflight._consume_balanced_braces(scope_code, start_idx)
+                if cur_idx is None:
+                    continue
                 inner_content = scope_code[start_idx + 1 : cur_idx - 1]
                 after_block = scope_code[cur_idx:]
+                block_span_len = cur_idx - start_idx
 
-                # Scan inner_content for statement-level assignments (p_d == 0 and k_d == 0)
+                # Scan inner_content for statement-level assignments (in_p == 0 and in_k == 0)
                 inner_assigns: list[tuple[str, int, int]] = []
                 in_p = 0
                 in_k = 0
@@ -602,14 +577,12 @@ class CadVerifier:
                             in_ready = True
                     elif not ch.isspace():
                         if in_p == 0 and in_k == 0 and in_ready:
-                            m_in = re.match(
-                                r"([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", inner_content[j:]
-                            )
+                            m_in = assign_pat.match(inner_content, j)
                             if m_in:
                                 v_name = m_in.group(1)
                                 if v_name in scope_vars:
-                                    inner_assigns.append((v_name, j, j + m_in.end()))
-                                j += m_in.end() - 1
+                                    inner_assigns.append((v_name, j, m_in.end()))
+                                j = m_in.end() - 1
                         in_ready = False
                     j += 1
 
@@ -623,20 +596,29 @@ class CadVerifier:
                     if not (used_in_rhs or used_after_block):
                         continue
                     abs_pos = base_offset + start_idx + 1 + var_pos
-                    line_num = clean_code[:abs_pos].count("\n") + 1
-                    findings.append(
-                        Finding(
-                            category="WARNING",
-                            code="SHADOWED_BLOCK_ASSIGNMENT",
-                            message=f"Variable '{var}' is reassigned inside {block_kind}() block at line {line_num}.",
-                            line=line_num,
-                            impact=f"OpenSCAD variables are immutable and lexical. Reassignment inside {block_kind}() only shadows the inner scope; outer '{var}' remains unchanged.",
-                            suggestion="Use ternary expression '(cond ? a : b)' or 'let()' instead of mutating inside block.",
-                        )
-                    )
+                    hit_key = (var, abs_pos)
+                    prev = shadow_hits.get(hit_key)
+                    # Keep only the innermost enclosing if/for block for a given assignment site.
+                    if prev is None or block_span_len < prev[0]:
+                        shadow_hits[hit_key] = (block_span_len, block_kind)
 
-        # 7. Extreme $fn guard (only flag runaway values, never style choices)
-        fn_matches = list(re.finditer(r"\$fn\s*=\s*([0-9]+)", clean_code))
+        for (var, abs_pos), (_span_len, block_kind) in sorted(
+            shadow_hits.items(), key=lambda item: (item[0][1], item[0][0])
+        ):
+            line_num = stmt_clean_code[:abs_pos].count("\n") + 1
+            findings.append(
+                Finding(
+                    category="WARNING",
+                    code="SHADOWED_BLOCK_ASSIGNMENT",
+                    message=f"Variable '{var}' is reassigned inside {block_kind}() block at line {line_num}.",
+                    line=line_num,
+                    impact=f"OpenSCAD variables are immutable and lexical. Reassignment inside {block_kind}() only shadows the inner scope; outer '{var}' remains unchanged.",
+                    suggestion="Use ternary expression '(cond ? a : b)' or 'let()' instead of mutating inside block.",
+                )
+            )
+
+        # 9. Extreme $fn guard (only flag runaway values, never style choices)
+        fn_matches = list(OpenScadPreflight._FN_ASSIGN_PATTERN.finditer(clean_code))
         fn_val = None
         global_fn_m = re.search(r"^[ \t]*\$fn\s*=\s*([0-9]+)\s*;", clean_code, re.MULTILINE)
         if global_fn_m:
@@ -644,25 +626,23 @@ class CadVerifier:
         elif fn_matches:
             fn_val = int(fn_matches[0].group(1))
 
-        for fm in fn_matches:
-            val = int(fm.group(1))
-            line_num = clean_code[: fm.start()].count("\n") + 1
-            if val > 512:
+        for severity, line_num, val in OpenScadPreflight.check_fn_limits(clean_code):
+            if severity == "block":
                 findings.append(
                     Finding(
                         category="CRITICAL",
                         code="PREFLIGHT_BLOCKED",
-                        message=f"$fn is set to {val} (> 512) at line {line_num}.",
+                        message=f"$fn is set to {val} (> {OpenScadPreflight.MAX_FN_HARD}) at line {line_num}.",
                         line=line_num,
-                        impact="Exceeds maximum safe facet limit (512) and stalls OpenSCAD compilation.",
+                        impact=f"Exceeds maximum safe facet limit ({OpenScadPreflight.MAX_FN_HARD}) and stalls OpenSCAD compilation.",
                     )
                 )
-            elif val > 256:
+            else:
                 findings.append(
                     Finding(
                         category="WARNING",
                         code="EXCESSIVE_FN",
-                        message=f"$fn is set to {val} (> 256) at line {line_num}.",
+                        message=f"$fn is set to {val} (> {OpenScadPreflight.MAX_FN_WARN}) at line {line_num}.",
                         line=line_num,
                         impact="Very high triangle count may slow rendering.",
                     )
@@ -678,13 +658,13 @@ class CadVerifier:
             is not None
         )
         declared_params = re.findall(
-            r"^[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=[^;]+;",
+            r"^[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=(?!=)[^;]+;",
             clean_code,
             re.MULTILINE,
         )
-        param_names = [p for p in declared_params if p != "EPS" and not p.startswith("$")]
+        param_names = [p for p in declared_params if p != "EPS"]
 
-        multi_part, is_assembly, mode_name = _detect_multi_part_intent(code)
+        multi_part, is_assembly, mode_name = _detect_multi_part_intent(normalized)
         code_meta = {
             "exists": True,
             "syntax_valid": not syntax_error,
@@ -707,8 +687,11 @@ class CadVerifier:
         findings: list[Finding] = []
         self._check_cancelled()
 
+        cached_metrics: dict[str, Any] | None = (
+            precomputed_metrics if _has_required_metrics(precomputed_metrics) else None
+        )
         has_mesh_file = stl_path.is_file() and stl_path.stat().st_size > 0
-        if not has_mesh_file and precomputed_metrics is None:
+        if cached_metrics is None and not has_mesh_file:
             findings.append(
                 Finding(
                     category="CRITICAL",
@@ -718,16 +701,6 @@ class CadVerifier:
                 )
             )
             return findings, {"exists": False}
-
-        cached_metrics: dict[str, Any] | None = None
-        if (
-            isinstance(precomputed_metrics, dict)
-            and "dimensions_mm" in precomputed_metrics
-            and "volume_mm3" in precomputed_metrics
-            and "boundary_edges" in precomputed_metrics
-            and "components" in precomputed_metrics
-        ):
-            cached_metrics = precomputed_metrics
 
         metrics_file = self.project_dir / ".cad_metrics.json"
         if cached_metrics is None and metrics_file.is_file():
@@ -741,31 +714,34 @@ class CadVerifier:
                         actual_sha = hashlib.sha256(stl_path.read_bytes()).hexdigest()
                         if actual_sha != expected_sha:
                             is_valid_cache = False
-                    model_path = self.project_dir / MODEL_FILENAME
-                    if is_valid_cache and model_path.is_file():
+                    if is_valid_cache:
                         expected_model_sha = cached_data.get("model_sha256")
-                        if not isinstance(expected_model_sha, str) or len(expected_model_sha) != 64:
-                            is_valid_cache = False
-                        else:
-                            raw_model = model_path.read_text(encoding="utf-8", errors="replace")
-                            norm_model = raw_model.replace("\r\n", "\n").replace("\r", "\n")
-                            actual_model_sha = hashlib.sha256(norm_model.encode("utf-8")).hexdigest()
-                            if actual_model_sha != expected_model_sha:
+                        norm_source = OpenScadPreflight.normalize_newlines(model_code) if model_code else ""
+                        if not norm_source:
+                            model_path = self.project_dir / MODEL_FILENAME
+                            if model_path.is_file():
+                                norm_source = OpenScadPreflight.normalize_newlines(
+                                    model_path.read_text(encoding="utf-8", errors="replace")
+                                )
+                        if norm_source:
+                            if not isinstance(expected_model_sha, str) or len(expected_model_sha) != 64:
                                 is_valid_cache = False
+                            else:
+                                actual_model_sha = hashlib.sha256(norm_source.encode("utf-8")).hexdigest()
+                                if actual_model_sha != expected_model_sha:
+                                    is_valid_cache = False
                     if is_valid_cache:
                         m = cached_data["metrics"]
-                        if (
-                            "dimensions_mm" in m
-                            and "volume_mm3" in m
-                            and "boundary_edges" in m
-                            and "components" in m
-                            and isinstance(m.get("compiler_warnings"), list)
-                        ):
+                        if _has_required_metrics(m) and isinstance(m.get("compiler_warnings"), list):
                             cached_metrics = m
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 pass
 
         if cached_metrics is None:
+            # Lazy imports keep cad_verification acyclic with agent.tools.__init__ -> cad_tool.
+            from agent.tools.cad_scripts.renderer import load_stl
+            from agent.tools.cad_scripts.runner import mesh_metrics
+
             self._check_cancelled()
             try:
                 vertices, triangles = load_stl(stl_path)
@@ -805,22 +781,25 @@ class CadVerifier:
                 )
                 return findings, {"exists": True, "valid": False}
 
-        dims = cached_metrics.get("dimensions_mm", {})
-        dim_x = float(dims.get("x", 0))
-        dim_y = float(dims.get("y", 0))
-        dim_z = float(dims.get("z", 0))
-        volume = float(cached_metrics.get("volume_mm3", 0.0))
-        raw_volume = float(cached_metrics.get("raw_volume", volume))
-        boundary_edges = int(cached_metrics.get("boundary_edges", 0))
-        multi_face_edges = int(cached_metrics.get("multi_face_edges", 0))
-        solid_count = int(cached_metrics.get("solid_count", 1))
-        vertex_count = int(cached_metrics.get("vertex_count", 0))
-        triangle_count = int(cached_metrics.get("triangle_count", 0))
+        dims_raw = cached_metrics.get("dimensions_mm")
+        dims = dims_raw if isinstance(dims_raw, dict) else {}
+        dim_x = float(dims.get("x", 0) or 0)
+        dim_y = float(dims.get("y", 0) or 0)
+        dim_z = float(dims.get("z", 0) or 0)
+        volume = float(cached_metrics.get("volume_mm3", 0.0) or 0.0)
+        raw_vol_val = cached_metrics.get("raw_volume")
+        raw_volume = float(volume if raw_vol_val is None else raw_vol_val)
+        boundary_edges = int(cached_metrics.get("boundary_edges", 0) or 0)
+        multi_face_edges = int(cached_metrics.get("multi_face_edges", 0) or 0)
+        solid_count = int(cached_metrics.get("solid_count", 1) or 0)
+        vertex_count = int(cached_metrics.get("vertex_count", 0) or 0)
+        triangle_count = int(cached_metrics.get("triangle_count", 0) or 0)
 
         # 0. OpenSCAD compiler diagnostics captured during execution
-        compiler_warnings_list = cached_metrics.get("compiler_warnings", [])
+        raw_cw_list = cached_metrics.get("compiler_warnings")
+        compiler_warnings_list = raw_cw_list if isinstance(raw_cw_list, list) else []
         verifier_model_code = model_code if len(model_code) <= 100_000 else ""
-        if compiler_warnings_list and not verifier_model_code:
+        if compiler_warnings_list and not model_code:
             model_src_path = self.project_dir / MODEL_FILENAME
             if model_src_path.is_file():
                 try:
@@ -828,17 +807,24 @@ class CadVerifier:
                         verifier_model_code = model_src_path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     verifier_model_code = ""
+        lookup_bosl2_hints = None
+        if compiler_warnings_list and self.bosl2_enabled:
+            # Lazy import keeps cad_verification acyclic with agent.tools.__init__ -> cad_tool.
+            from agent.tools.bosl2_index import lookup_bosl2_hints
         seen_cw: set[tuple[str, int | None]] = set()
         for cw in compiler_warnings_list:
+            if not isinstance(cw, dict):
+                continue
             msg = str(cw.get("message", "")).strip()
-            lineno = cw.get("line")
+            raw_lineno = cw.get("line")
+            lineno = raw_lineno if isinstance(raw_lineno, int) and not isinstance(raw_lineno, bool) else None
             if not msg or (msg, lineno) in seen_cw:
                 continue
             seen_cw.add((msg, lineno))
             msg_lower = msg.lower()
             bosl2_sig_hints = (
                 lookup_bosl2_hints(msg, model_code=verifier_model_code, limit=1)
-                if self.bosl2_enabled
+                if lookup_bosl2_hints is not None
                 else []
             )
             if re.search(
@@ -926,8 +912,8 @@ class CadVerifier:
                 if printer_spec.get("bed_explicit"):
                     bed_x = float(printer_spec.get("bed_x_mm") or 256.0)
                     bed_y = float(printer_spec.get("bed_y_mm") or 256.0)
-                    fits_normal = (dim_x <= bed_x and dim_y <= bed_y)
-                    fits_rotated = (dim_x <= bed_y and dim_y <= bed_x)
+                    fits_normal = dim_x <= bed_x and dim_y <= bed_y
+                    fits_rotated = dim_x <= bed_y and dim_y <= bed_x
                     if not (fits_normal or fits_rotated):
                         findings.append(
                             Finding(
@@ -1114,7 +1100,8 @@ class CadVerifier:
                     c_ratio = float(c.get("bed_contact_ratio", 0.0) or 0.0)
                     c_bbox = c.get("bbox_mm") or [0.0, 0.0, 0.0]
                     c_dz = float(c_bbox[2]) if len(c_bbox) >= 3 else 0.0
-                    c_xy = c.get("center_xy") or [0.0, 0.0]
+                    c_xy_raw = c.get("center_xy")
+                    c_xy = c_xy_raw if isinstance(c_xy_raw, list) and len(c_xy_raw) >= 2 else [0.0, 0.0]
                     part_label = (
                         f"Component #{c_idx} at XY=({c_xy[0]:.1f}, {c_xy[1]:.1f}) mm"
                         if len(grounded_comps) > 1
@@ -1148,6 +1135,7 @@ class CadVerifier:
                                 f"X=[{support_bounds['min_x']:.1f}, {support_bounds['max_x']:.1f}], "
                                 f"Y=[{support_bounds['min_y']:.1f}, {support_bounds['max_y']:.1f}] mm"
                                 if isinstance(support_bounds, dict)
+                                and {"min_x", "max_x", "min_y", "max_y"} <= support_bounds.keys()
                                 else "Z=0 contact polygon"
                             )
                             findings.append(
@@ -1231,9 +1219,11 @@ class CadVerifier:
             # 5e. Local & global thin-wall advisories
             min_wall_t = printability.get("min_wall_thickness_mm")
             min_wall_loc = printability.get("min_wall_location") or {}
-            if isinstance(min_wall_t, (int, float)) and min_wall_t < nozzle_dia * MIN_FEATURE_RATIO:
+            has_numeric_wall = isinstance(min_wall_t, (int, float)) and not isinstance(min_wall_t, bool)
+            if has_numeric_wall and min_wall_t < nozzle_dia * MIN_FEATURE_RATIO:
                 loc_z = min_wall_loc.get("z_mm", 0.0)
-                loc_xy = min_wall_loc.get("xy_mm") or [0.0, 0.0]
+                loc_xy_raw = min_wall_loc.get("xy_mm")
+                loc_xy = loc_xy_raw if isinstance(loc_xy_raw, list) and len(loc_xy_raw) >= 2 else [0.0, 0.0]
                 findings.append(
                     Finding(
                         category="WARNING",
@@ -1249,7 +1239,7 @@ class CadVerifier:
                 surf_area > 0
                 and volume > 0
                 and not any(d <= 0.0001 for d in (dim_x, dim_y, dim_z))
-                and (not isinstance(min_wall_t, (int, float)) or min_wall_t < nozzle_dia)
+                and (not has_numeric_wall or min_wall_t < nozzle_dia)
             ):
                 effective_t = 2.0 * volume / surf_area
                 if effective_t < 0.45 * nozzle_dia:
@@ -1281,72 +1271,3 @@ class CadVerifier:
             "printability": printability,
         }
         return findings, mesh_meta
-
-    def _build_envelope(
-        self,
-        findings: list[Finding],
-        code_integrity: dict[str, Any],
-        mesh_integrity: dict[str, Any],
-    ) -> dict[str, Any]:
-        criticals = [f for f in findings if f.category == "CRITICAL"]
-        warnings = [f for f in findings if f.category == "WARNING"]
-        infos = [f for f in findings if f.category == "INFO"]
-
-        # Risk score calculation: 0 (perfect) to 100 (critical fail)
-        phys_warn_count = sum(1 for w in warnings if w.code in PHYSICAL_WARNING_CODES)
-        code_warn_count = len(warnings) - phys_warn_count
-
-        warning_score = min(40, phys_warn_count * 15 + code_warn_count * 10)
-        critical_score = min(100, len(criticals) * 50)
-        if criticals:
-            risk_score = min(100, max(60, critical_score + warning_score))
-            status = "FAILED"
-            risk_level = "HIGH_RISK"
-        elif warnings:
-            risk_score = min(40, max(10, warning_score))
-            status = "WARNING"
-            risk_level = "MODERATE_RISK" if risk_score >= 25 else "LOW_RISK"
-        else:
-            risk_score = 0
-            status = "PASSED"
-            risk_level = "EXCELLENT"
-
-        summary_parts = []
-        if criticals:
-            summary_parts.append(f"{len(criticals)} critical issue(s)")
-        if warnings:
-            summary_parts.append(f"{len(warnings)} warning(s)")
-        if infos:
-            summary_parts.append(f"{len(infos)} note(s)")
-        if not findings:
-            summary_parts.append("All checks passed cleanly")
-
-        watertight_str = "watertight" if mesh_integrity.get("watertight") else "non-manifold/unverified"
-        summary = (
-            f"Verification {status}: {', '.join(summary_parts)}. "
-            f"Risk score: {risk_score}/100 ({risk_level}). Mesh is {watertight_str}."
-        )
-
-        category_order = {"CRITICAL": 0, "WARNING": 1, "INFO": 2}
-        sorted_findings = sorted(
-            findings,
-            key=lambda f: (
-                category_order.get(f.category, 3),
-                f.line if f.line is not None else 999999,
-                f.code,
-                f.message,
-            ),
-        )
-
-        return {
-            "status": status,
-            "risk_score": risk_score,
-            "risk_level": risk_level,
-            "critical_count": len(criticals),
-            "warning_count": len(warnings),
-            "info_count": len(infos),
-            "summary": summary,
-            "findings": [f.to_dict() for f in sorted_findings],
-            "code_integrity": code_integrity,
-            "mesh_integrity": mesh_integrity,
-        }

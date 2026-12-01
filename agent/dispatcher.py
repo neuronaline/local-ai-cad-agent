@@ -30,7 +30,7 @@ _LOG = logging.getLogger(__name__)
 from agent.tool_results import failure as tool_failure
 from agent.tool_results import success as tool_success
 from agent.tools.cad_tool import RenderMode
-from agent.tools.cad_verifier import verification_passed
+from cad_verification import verification_passed
 
 
 def _is_empty_or_none(val: object) -> bool:

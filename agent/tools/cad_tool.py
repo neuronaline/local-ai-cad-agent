@@ -19,9 +19,8 @@ from agent.io import atomic_write_bytes
 from agent.llm_base import RequestCancelled
 from agent.review_paths import review_dir
 from agent.revisions import MODEL_FILENAME, RevisionIntegrityError, RevisionStore
-from agent.sandbox import OPENSCAD_LIBRARY_DIR, command as sandbox_command
-from agent.tools.cad_verifier import CadVerifier, verification_passed
-from agent.tools.file_tool import FileTool
+from agent.sandbox import OPENSCAD_LIBRARY_DIR
+from agent.sandbox import command as sandbox_command
 from agent.tools.process_runner import (
     MAX_SANDBOX_TIMEOUT_SECONDS,
     ProcessSlot,
@@ -31,6 +30,7 @@ from agent.tools.process_runner import (
 )
 from agent.tools.review_promotion import atomic_swap_directory
 from agent.tools.tool_events import publish_tool_phase
+from cad_verification import CadVerifier, OpenScadPreflight, verification_passed
 
 # Sandbox-side script files. The host copies these into the bubblewrap
 # workspace so the runner can ``import renderer`` instead of relying on a
@@ -270,7 +270,7 @@ class CadTool:
             raise ValueError(f"{MODEL_FILENAME} does not exist yet.")
         model_code = model_path.read_text(encoding="utf-8")
         model_code = model_code.replace("\r\n", "\n").replace("\r", "\n")
-        FileTool.validate_model(model_code)
+        OpenScadPreflight.check(model_code)
 
         model_sha = hashlib.sha256(model_code.encode("utf-8")).hexdigest()
         toolchain = _toolchain_id()

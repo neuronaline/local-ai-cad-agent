@@ -1654,7 +1654,7 @@ def restore_revision(project_name: str, revision_id: str):
 
         # Fast path: Check for pre-built artifacts in cache (<15ms)
         from agent.tools.cad_tool import CadTool, RenderMode, _toolchain_id
-        from agent.tools.cad_verifier import CadVerifier, verification_passed
+        from cad_verification import CadVerifier, verification_passed
 
         cache_dir = project_dir / ".cad-agent" / "cache" / revision.model_sha256
         cached_preview = cache_dir / "preview.stl"
@@ -1771,6 +1771,7 @@ def restore_revision(project_name: str, revision_id: str):
             user_printer=settings.user_printer,
             user_nozzle=settings.user_nozzle,
             user_filament=settings.user_filament,
+            bosl2_enabled=settings.openscad_bosl2_enabled,
         )
         try:
             build = cad.build(mode=RenderMode.NONE)
@@ -1850,7 +1851,7 @@ def build_project(project_name: str):
 
         bus = current_app.config["EVENT_BUS"]
         from agent.tools.cad_tool import CadTool, RenderMode
-        from agent.tools.cad_verifier import verification_passed
+        from cad_verification import verification_passed
         cad = CadTool(
             project_dir,
             None,
@@ -1858,6 +1859,7 @@ def build_project(project_name: str):
             user_printer=settings.user_printer,
             user_nozzle=settings.user_nozzle,
             user_filament=settings.user_filament,
+            bosl2_enabled=settings.openscad_bosl2_enabled,
         )
         try:
             build = cad.build(mode=RenderMode.NONE)

@@ -17,7 +17,8 @@ from agent.reflection import SensesStore
 from agent.review_paths import review_dir
 from agent.revisions import RevisionIntegrityError
 from agent.tools.bosl2_index import lookup_bosl2_hints
-from agent.tools.file_tool import MatchError, OpenScadPreflightError
+from agent.tools.file_tool import MatchError
+from cad_verification import OpenScadPreflightError
 
 _LOG = logging.getLogger(__name__)
 
