@@ -565,7 +565,9 @@ def get_project_context_snapshot(
             {
                 "role": "system",
                 "content": get_system_prompt(
-                    bosl2_enabled=settings.openscad_bosl2_enabled
+                    bosl2_enabled=settings.openscad_bosl2_enabled,
+                    came_to_my_senses=settings.agent_came_to_my_senses,
+                    malfunction_at_work=settings.agent_malfunction_at_work,
                 ),
             },
             AgentRunner._project_state_message(
@@ -576,6 +578,9 @@ def get_project_context_snapshot(
                 user_nozzle=settings.user_nozzle,
                 user_filament=settings.user_filament,
                 user_additional_info=settings.user_additional_info,
+                senses_workspace_root=(
+                    settings.workspace_root if settings.agent_came_to_my_senses else None
+                ),
             ),
             *history,
         ]

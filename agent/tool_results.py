@@ -13,8 +13,10 @@ from PIL import Image, UnidentifiedImageError
 
 from agent.images import as_chat_image
 from agent.prompt import TOOL_HINTS
+from agent.reflection import SensesStore
 from agent.review_paths import review_dir
 from agent.revisions import RevisionIntegrityError
+from agent.tools.bosl2_index import lookup_bosl2_hints
 from agent.tools.file_tool import MatchError, OpenScadPreflightError
 
 _LOG = logging.getLogger(__name__)
@@ -24,9 +26,27 @@ def success(tool: str, data: Any) -> str:
     return json.dumps({"ok": True, "tool": tool, "data": data}, ensure_ascii=False)
 
 
-def failure(tool: str, error: Exception) -> str:
+def failure(
+    tool: str,
+    error: Exception,
+    *,
+    model_code: str = "",
+    workspace_root: Path | None = None,
+    bosl2_enabled: bool = True,
+    senses_enabled: bool = False,
+) -> str:
     message = str(error) or type(error).__name__
     code, phase, retryable, hint = _classify(tool, error, message)
+    if tool == "cad_build":
+        extra_hints: list[str] = []
+        if bosl2_enabled:
+            extra_hints.extend(lookup_bosl2_hints(message, model_code=model_code, limit=2))
+        if senses_enabled and workspace_root is not None:
+            matched_lessons = SensesStore(workspace_root).match_for_error(message, limit=2)
+            for lesson in matched_lessons:
+                extra_hints.append(f"Relevant lesson: {lesson}")
+        if extra_hints:
+            hint = (hint + "\n" if hint else "") + "\n".join(extra_hints)
     detail: dict[str, Any] = {
         "code": code,
         "phase": phase,
@@ -82,7 +102,13 @@ def compact_verification_findings(findings: list[Any], limit: int = 8) -> list[d
     return compacted
 
 
-def compact_for_context(tool: str, result: str) -> str:
+def compact_for_context(
+    tool: str,
+    result: str,
+    *,
+    workspace_root: Path | None = None,
+    senses_enabled: bool = False,
+) -> str:
     """Compact verbose tool envelopes for LLM context while keeping essential metrics."""
     if tool not in {
         "cad_build",
@@ -211,8 +237,26 @@ def compact_for_context(tool: str, result: str) -> str:
         }
         findings = verif.get("findings")
         if findings:
-            verif_dict["findings"] = compact_verification_findings(findings)
+            compacted_findings = compact_verification_findings(findings)
+            verif_dict["findings"] = compacted_findings
+            if senses_enabled and workspace_root is not None and compacted_findings:
+                actionable_findings = [
+                    f
+                    for f in compacted_findings
+                    if str(f.get("category") or "").upper() in {"CRITICAL", "WARNING"}
+                ]
+                if actionable_findings:
+                    findings_query = "\n".join(
+                        f"{f.get('code') or ''} {f.get('message') or ''} {f.get('suggestion') or ''}"
+                        for f in actionable_findings
+                    )
+                    matched = SensesStore(workspace_root).match_for_error(findings_query, limit=2)
+                    if matched:
+                        compact_data["relevant_lessons"] = matched
         compact_data["verification"] = verif_dict
+    echo_output = metrics.get("echo_output")
+    if isinstance(echo_output, list) and echo_output:
+        compact_data["echo_output"] = echo_output[:12]
     raw_images = data.get("images")
     if isinstance(raw_images, list) and raw_images:
         compact_data["images"] = [
@@ -370,7 +414,23 @@ def _classify(tool: str, error: Exception, message: str) -> tuple[str, str, bool
             TOOL_HINTS["MODEL_MISSING"].format(filename="model.scad"),
         )
     if tool == "cad_build":
-        if "cgal" in lower or "assertion violation" in lower:
+        is_cgal_error = (
+            "cgal error" in lower
+            or "cgal_nef" in lower
+            or "assertion violation" in lower
+        )
+        if (
+            ("assertion '" in lower or "error: assertion" in lower or "assertion failed" in lower)
+            and "failed" in lower
+            and not is_cgal_error
+        ):
+            return (
+                "OPENSCAD_ASSERTION_FAILED",
+                "build",
+                True,
+                TOOL_HINTS["OPENSCAD_ASSERTION_FAILED"],
+            )
+        if is_cgal_error:
             return (
                 "CAD_BUILD_FAILED",
                 "build",

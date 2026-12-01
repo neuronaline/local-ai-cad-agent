@@ -26,6 +26,7 @@ const KNOWN_EVENTS = [
   'project_deleted',
   'project_renamed',
   'settings_updated',
+  'reflection_notice',
   'stream_reset',
 ];
 

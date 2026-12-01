@@ -53,6 +53,8 @@ class OpenAIClient(ChatCompletionsClient):
             "prompt_cache_key": get_prompt_cache_key(
                 self.session_id,
                 bosl2_enabled=self.settings.openscad_bosl2_enabled,
+                came_to_my_senses=self.settings.agent_came_to_my_senses,
+                malfunction_at_work=self.settings.agent_malfunction_at_work,
             ),
             "stream": True,
             "stream_options": {"include_usage": True},

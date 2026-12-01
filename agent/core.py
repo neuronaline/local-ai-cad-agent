@@ -73,6 +73,14 @@ from agent.prompt import (
     format_unverified_model_nudge,
     get_system_prompt,
 )
+from agent.reflection import (
+    MalfunctionStore,
+    ReflectionParseResult,
+    ReflectionStreamFilter,
+    SensesStore,
+    extract_reflection_blocks,
+    maybe_start_auto_compact,
+)
 from agent.revisions import (
     MODEL_FILENAME,
     RevisionStore,
@@ -126,6 +134,7 @@ class ProjectTools:
         stop_event: threading.Event | None = None,
     ) -> None:
         self.project_dir = project_dir
+        self.settings = settings
         self.revisions = RevisionStore(
             project_dir,
             retention_count=settings.revision_retention_count if settings else 0,
@@ -142,6 +151,7 @@ class ProjectTools:
             user_printer=(settings.user_printer if settings else ""),
             user_nozzle=(settings.user_nozzle if settings else ""),
             user_filament=(settings.user_filament if settings else "PLA"),
+            bosl2_enabled=(settings.openscad_bosl2_enabled if settings else True),
             stop_event=stop_event,
         )
         self.image = ImageTool(project_dir, publish)
@@ -297,6 +307,8 @@ class _RunState:
     export_3mf_retries: int = 0
     completed: bool = False
     stop_event: threading.Event = field(default_factory=threading.Event)
+    stream_filter: ReflectionStreamFilter = field(default_factory=ReflectionStreamFilter)
+    pending_reflection: ReflectionParseResult | None = None
 
 
 def _extract_reasoning(message: dict[str, Any]) -> str:
@@ -744,6 +756,8 @@ class AgentRunner:
                 state.current_message_id = uuid.uuid4().hex
                 state.current_content = ""
                 state.current_reasoning = ""
+                state.stream_filter.reset()
+                state.pending_reflection = None
                 state.last_turn_was_continuation = False
                 outcome = self._run_turn(state)
                 if outcome is _TurnOutcome.CONTINUE:
@@ -917,6 +931,10 @@ class AgentRunner:
             delta = event_payload.get("delta") or ""
             if event_type == "content":
                 state.current_content += delta
+                filtered = state.stream_filter.feed(delta)
+                if not filtered:
+                    return
+                event_payload["delta"] = filtered
                 sse_name = "agent_content_delta"
             elif event_type == "reasoning":
                 state.current_reasoning += delta
@@ -944,6 +962,7 @@ class AgentRunner:
             elif event_type == "reset":
                 state.current_content = ""
                 state.current_reasoning = ""
+                state.stream_filter.reset()
                 state.current_message_id = uuid.uuid4().hex
                 publish(
                     "agent_stream_reset",
@@ -1019,6 +1038,7 @@ class AgentRunner:
                 self._publish_usage(state.project, usage, state=state)
                 raw_partial = trunc_err.partial_content or ""
                 cleaned_partial, extra_tcs = extract_text_tool_calls(raw_partial)
+                cleaned_partial = extract_reflection_blocks(cleaned_partial).clean_text
                 raw_text = cleaned_partial.strip()
                 has_real_prose = bool(raw_text) and not state.export_3mf
                 published_text = (
@@ -1124,6 +1144,27 @@ class AgentRunner:
             raise
         if state.stop_event.is_set():
             raise RequestCancelled("Task stopped by the user.")
+        flushed_tail = state.stream_filter.flush()
+        if flushed_tail:
+            self.publish(
+                "agent_content_delta",
+                {
+                    "project": state.project,
+                    "run_id": state.run_id,
+                    "message_id": state.current_message_id,
+                    "delta": flushed_tail,
+                },
+            )
+            if state.activity_logger is not None:
+                state.activity_logger.log(
+                    "agent_content_delta",
+                    {
+                        "run_id": state.run_id,
+                        "message_id": state.current_message_id,
+                        "delta": flushed_tail,
+                    },
+                    run_id=state.run_id,
+                )
         if (
             awaiting_tool_render
             and getattr(state.client, "last_image_fallback_used", False)
@@ -1148,6 +1189,13 @@ class AgentRunner:
             for_storage=True,
         )
         tool_calls = normalize_tool_calls(assistant_message.get("tool_calls"))
+        parsed_reflection = extract_reflection_blocks(
+            assistant_message.get("content") or ""
+        )
+        if parsed_reflection.had_tags:
+            assistant_message["content"] = parsed_reflection.clean_text
+            if not tool_calls:
+                state.pending_reflection = parsed_reflection
         raw_content = (assistant_message.get("content") or "").strip()
         turn_reasoning = _extract_reasoning(assistant_message)
         if tool_calls:
@@ -1157,7 +1205,7 @@ class AgentRunner:
             invalid_final = False
         else:
             assistant_message.pop("tool_calls", None)
-            if not raw_content and turn_reasoning:
+            if not raw_content and turn_reasoning and not parsed_reflection.had_tags:
                 can_continue = (
                     state.truncation_continuations < 3
                     and state.total_truncation_continuations < _MAX_TOTAL_TRUNCATION_CONTINUATIONS
@@ -1417,6 +1465,7 @@ class AgentRunner:
                     },
                 )
                 self._publish_terminal_failure(state.project, run_id=state.run_id)
+                self._process_reflection(state)
                 return _TurnOutcome.DRAWING_NOT_CREATED
             if state.model_mutated:
                 if state.cad_nudge_count < 2:
@@ -1441,6 +1490,7 @@ class AgentRunner:
                     },
                 )
                 self._publish_terminal_failure(state.project, run_id=state.run_id)
+                self._process_reflection(state)
                 return _TurnOutcome.DRAWING_NOT_CREATED
             self._complete(
                 state.project,
@@ -1449,6 +1499,7 @@ class AgentRunner:
                 run_id=state.run_id,
                 message_id=state.current_message_id,
             )
+            self._process_reflection(state)
             return _TurnOutcome.COMPLETED
         if state.model_mutated and state.cad_fix_required:
             if state.verification_nudge_count < 2:
@@ -1471,6 +1522,7 @@ class AgentRunner:
                 },
             )
             self._publish_terminal_failure(state.project, run_id=state.run_id)
+            self._process_reflection(state)
             return _TurnOutcome.FINAL_VERIFICATION_MISSING
         self._complete(
             state.project,
@@ -1479,7 +1531,118 @@ class AgentRunner:
             run_id=state.run_id,
             message_id=state.current_message_id,
         )
+        self._process_reflection(state)
         return _TurnOutcome.COMPLETED
+
+    def _process_reflection(self, state: _RunState) -> None:
+        """Persist extracted ``came_to_my_senses`` and ``malfunction_at_work`` blocks."""
+        reflection = state.pending_reflection
+        state.pending_reflection = None
+        if reflection is None or state.export_3mf:
+            return
+
+        eff_settings = state.settings or self.settings
+        workspace_root = eff_settings.workspace_root
+        model_key = eff_settings.active_model_key
+
+        # Verified-Pass Gate for lessons: never learn from unbuilt, unmutated,
+        # or CRITICAL-failing builds.
+        verified_pass = (
+            state.model_mutated
+            and bool(state.preview_id)
+            and not state.cad_fix_required
+        )
+        if (
+            eff_settings.agent_came_to_my_senses
+            and verified_pass
+            and reflection.lessons
+        ):
+            try:
+                store = SensesStore(workspace_root)
+                result = store.add_lessons(reflection.lessons, model=model_key)
+                if result.added:
+                    count = len(result.added)
+                    noun = "lesson" if count == 1 else "lessons"
+                    self.publish(
+                        "reflection_notice",
+                        {
+                            "project": state.project,
+                            "run_id": state.run_id,
+                            "kind": "senses",
+                            "count": count,
+                            "total": result.total_count,
+                            "message": (
+                                f"Saved {count} new SCAD {noun} "
+                                f"({result.total_count} total — use /senses to manage)."
+                            ),
+                        },
+                        transient=True,
+                    )
+                if result.should_auto_compact:
+                    project_name = state.project
+                    run_id = state.run_id
+
+                    def _on_compact_done(compact_res: Any) -> None:
+                        self.publish(
+                            "reflection_notice",
+                            {
+                                "project": project_name,
+                                "run_id": run_id,
+                                "kind": "senses_compacted",
+                                "before_count": compact_res.before_count,
+                                "after_count": compact_res.after_count,
+                                "message": (
+                                    f"Auto-compacted SCAD lessons "
+                                    f"({compact_res.before_count} -> {compact_res.after_count})."
+                                ),
+                            },
+                            transient=True,
+                        )
+
+                    maybe_start_auto_compact(
+                        workspace_root,
+                        eff_settings,
+                        on_complete=_on_compact_done,
+                    )
+            except Exception as exc:  # noqa: BLE001 - Reflection persistence must not fail completed runs.
+                _LOG.warning("Failed to persist came_to_my_senses lessons: %s", exc)
+
+        if eff_settings.agent_malfunction_at_work and reflection.malfunctions:
+            try:
+                m_store = MalfunctionStore(workspace_root)
+                saved_tools: list[str] = []
+                saved_count = 0
+                for item in reflection.malfunctions:
+                    entry = m_store.add_entry(
+                        item.tool_names,
+                        item.summary,
+                        model=model_key,
+                        run_id=state.run_id,
+                    )
+                    if entry is not None:
+                        saved_count += 1
+                        for tool_name in entry["tool_names"]:
+                            if tool_name not in saved_tools:
+                                saved_tools.append(tool_name)
+                if saved_count > 0:
+                    tools_label = ", ".join(saved_tools) if saved_tools else "tools"
+                    self.publish(
+                        "reflection_notice",
+                        {
+                            "project": state.project,
+                            "run_id": state.run_id,
+                            "kind": "malfunction",
+                            "tools": saved_tools,
+                            "count": saved_count,
+                            "message": (
+                                f"Recorded tool malfunction report ({tools_label}) — "
+                                "use /malfunctions to inspect."
+                            ),
+                        },
+                        transient=True,
+                    )
+            except Exception as exc:  # noqa: BLE001 - Reflection persistence must not fail runs.
+                _LOG.warning("Failed to persist malfunction_at_work report: %s", exc)
 
     def _finalize_3mf_export(
         self, state: _RunState, content: str, full_reasoning: str
@@ -1998,7 +2161,8 @@ class AgentRunner:
                 "message": "Task stopped.",
             },
         )
-        partial_content = (getattr(state, "current_content", "") or "").strip()
+        raw_partial_content = getattr(state, "current_content", "") or ""
+        partial_content = extract_reflection_blocks(raw_partial_content).clean_text.strip()
         partial_reasoning = (getattr(state, "current_reasoning", "") or "").strip()
 
         if partial_content or partial_reasoning:
@@ -2229,7 +2393,9 @@ class AgentRunner:
             {
                 "role": "system",
                 "content": get_system_prompt(
-                    bosl2_enabled=eff_settings.openscad_bosl2_enabled
+                    bosl2_enabled=eff_settings.openscad_bosl2_enabled,
+                    came_to_my_senses=eff_settings.agent_came_to_my_senses,
+                    malfunction_at_work=eff_settings.agent_malfunction_at_work,
                 ),
             },
             self._project_state_message(
@@ -2240,6 +2406,11 @@ class AgentRunner:
                 user_nozzle=eff_settings.user_nozzle,
                 user_filament=eff_settings.user_filament,
                 user_additional_info=eff_settings.user_additional_info,
+                senses_workspace_root=(
+                    eff_settings.workspace_root
+                    if eff_settings.agent_came_to_my_senses
+                    else None
+                ),
             ),
             *history,
         ]
@@ -2256,6 +2427,7 @@ class AgentRunner:
         user_nozzle: str = "",
         user_filament: str = "",
         user_additional_info: str = "",
+        senses_workspace_root: Path | None = None,
     ) -> dict[str, str]:
         """Provide initial workspace state after the cacheable system prefix.
 
@@ -2264,8 +2436,12 @@ class AgentRunner:
         See :data:`agent.prompt._OPERATIONAL_RULES` for the instruction the
         model receives.
         """
-        existed, code = cls._initial_model_state(
-            project_dir, history, is_retry=is_retry, persist=persist
+        existed, code, learned_lessons = cls._initial_conversation_state(
+            project_dir,
+            history,
+            is_retry=is_retry,
+            persist=persist,
+            senses_workspace_root=senses_workspace_root,
         )
         content = format_project_state(
             existed,
@@ -2275,6 +2451,7 @@ class AgentRunner:
             user_nozzle=user_nozzle,
             user_filament=user_filament,
             user_additional_info=user_additional_info,
+            learned_lessons=learned_lessons if senses_workspace_root is not None else "",
         )
         # Gemini normalizes all system messages into an immutable instruction.
         # Keeping workspace state in a later user message lets its
@@ -2298,11 +2475,32 @@ class AgentRunner:
         is_retry: bool = False,
         persist: bool = True,
     ) -> tuple[bool, str]:
-        """Determine whether model.scad existed and its content at the start of this conversation.
+        """Determine whether model.scad existed and its content at the start of this conversation."""
+        existed, content, _ = cls._initial_conversation_state(
+            project_dir,
+            history,
+            is_retry=is_retry,
+            persist=persist,
+            senses_workspace_root=None,
+        )
+        return existed, content
+
+    @classmethod
+    def _initial_conversation_state(
+        cls,
+        project_dir: Path,
+        history: list[dict] | None = None,
+        *,
+        is_retry: bool = False,
+        persist: bool = True,
+        senses_workspace_root: Path | None = None,
+    ) -> tuple[bool, str, str]:
+        """Determine frozen initial model state + learned lessons for this conversation.
 
         To preserve byte-identical prompt prefixes across all turns (enabling
-        provider-side prompt caching), the initial project state must remain
-        frozen for the duration of the conversation.
+        provider-side prompt caching), both the initial model snapshot and
+        ``<learned_lessons>`` remain frozen for the duration of the
+        conversation and only refresh on a fresh conversation or after ``/reset``.
         """
         state_file = project_dir / ".agent_initial_state.json"
         if state_file.is_file():
@@ -2311,6 +2509,7 @@ class AgentRunner:
                 if isinstance(data, dict) and "existed" in data:
                     existed = bool(data["existed"])
                     content = str(data.get("content", ""))
+                    learned_lessons = str(data.get("learned_lessons", ""))
                     should_refresh = (
                         not history
                         if not persist
@@ -2324,18 +2523,32 @@ class AgentRunner:
                             if (real_exists and model_file.stat().st_size <= 100_000)
                             else ""
                         )
-                        if real_exists != existed or current_content != content:
+                        current_lessons = (
+                            SensesStore(senses_workspace_root).format_for_context()
+                            if senses_workspace_root is not None
+                            else ""
+                        )
+                        if (
+                            real_exists != existed
+                            or current_content != content
+                            or current_lessons != learned_lessons
+                        ):
                             existed = real_exists
                             content = current_content
+                            learned_lessons = current_lessons
                             if persist:
                                 try:
                                     atomic_write_json(
                                         state_file,
-                                        {"existed": existed, "content": content},
+                                        {
+                                            "existed": existed,
+                                            "content": content,
+                                            "learned_lessons": learned_lessons,
+                                        },
                                     )
                                 except OSError:
                                     pass
-                    return existed, content
+                    return existed, content, learned_lessons
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 pass
 
@@ -2373,15 +2586,25 @@ class AgentRunner:
             except OSError:
                 pass
 
+        learned_lessons = (
+            SensesStore(senses_workspace_root).format_for_context()
+            if senses_workspace_root is not None
+            else ""
+        )
+
         if persist:
             try:
                 atomic_write_json(
                     state_file,
-                    {"existed": existed, "content": content},
+                    {
+                        "existed": existed,
+                        "content": content,
+                        "learned_lessons": learned_lessons,
+                    },
                 )
             except OSError:
                 pass
-        return existed, content
+        return existed, content, learned_lessons
 
     @staticmethod
     def _last_message_has_tool_image(messages: list[dict]) -> bool:
@@ -2749,6 +2972,9 @@ class AgentRunner:
         """
         cleaned_msg, _ = extract_text_tool_calls(message)
         message = cleaned_msg if cleaned_msg is not None else message
+        reflection_stripped = extract_reflection_blocks(message)
+        if reflection_stripped.had_tags:
+            message = reflection_stripped.clean_text or "Task completed."
         if reasoning and message.strip() == reasoning.strip():
             reasoning = ""
 

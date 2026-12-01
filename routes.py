@@ -57,6 +57,16 @@ from agent.print_advisor import (
     format_3mf_command_prompt,
 )
 from agent.prompt import UI_EXAMPLE_PROMPTS
+from agent.reflection import (
+    SENSES_AUTO_COMPACT_THRESHOLD,
+    SENSES_WARN_THRESHOLD,
+    CompactionInProgressError,
+    CompactionOutputError,
+    MalfunctionStore,
+    SensesStore,
+    compact_senses_with_llm,
+    is_compacting,
+)
 from agent.review_paths import review_dir
 from agent.revisions import (
     MODEL_FILENAME,
@@ -617,6 +627,8 @@ def project_view(name: str) -> str:
         "index.html",
         project_name=name,
         show_info_messages=settings.show_info_messages,
+        came_to_my_senses_enabled=settings.agent_came_to_my_senses,
+        malfunction_at_work_enabled=settings.agent_malfunction_at_work,
         viewer_grid_size=settings.viewer_grid_size,
         viewer_grid_divisions=settings.viewer_grid_divisions,
         reasoning_effort=proj_effort,
@@ -1696,6 +1708,7 @@ def restore_revision(project_name: str, revision_id: str):
                 user_printer=settings.user_printer,
                 user_nozzle=settings.user_nozzle,
                 user_filament=settings.user_filament,
+                bosl2_enabled=settings.openscad_bosl2_enabled,
             )
             verification = verifier.verify(
                 precomputed_metrics=metrics,
@@ -1933,3 +1946,118 @@ def update_project_code(project_name: str):
             "bytes": len(code.encode("utf-8")),
             "revision_id": revision.id,
         })
+
+
+# ---------------------------------------------------------------------------
+# Experiential reflection stores (/senses and opt-in /malfunctions)
+# ---------------------------------------------------------------------------
+
+
+@agent_bp.get("/api/senses")
+def get_senses():
+    settings: Settings = current_app.config["SETTINGS"]
+    store = SensesStore(settings.workspace_root)
+    entries = store.entries()
+    return jsonify({
+        "enabled": settings.agent_came_to_my_senses,
+        "entries": entries,
+        "count": len(entries),
+        "warn_threshold": SENSES_WARN_THRESHOLD,
+        "auto_compact_threshold": SENSES_AUTO_COMPACT_THRESHOLD,
+        "compacting": is_compacting(settings.workspace_root),
+    })
+
+
+@agent_bp.post("/api/senses/compact")
+def compact_senses():
+    settings: Settings = current_app.config["SETTINGS"]
+    if not settings.agent_came_to_my_senses:
+        return jsonify({"error": "came_to_my_senses is disabled in config.yaml."}), 403
+    raw_payload = request.get_json(silent=True)
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
+    model_key = str(payload.get("model_key") or "").strip() or None
+    reasoning_effort = payload.get("reasoning_effort")
+    if reasoning_effort is not None:
+        reasoning_effort = str(reasoning_effort).strip() or None
+    try:
+        result = compact_senses_with_llm(
+            settings.workspace_root,
+            settings,
+            model_key=model_key,
+            reasoning_effort=reasoning_effort,
+        )
+    except CompactionInProgressError as error:
+        return jsonify({"error": str(error)}), 409
+    except CompactionOutputError as error:
+        return jsonify({"error": str(error)}), 502
+    except (ValueError, TypeError) as error:
+        return jsonify({"error": str(error)}), 400
+    except Exception as error:  # noqa: BLE001
+        return jsonify({"error": f"Compaction failed: {error}"}), 500
+    return jsonify({
+        "before_count": result.before_count,
+        "after_count": result.after_count,
+        "entries": result.entries,
+        "backup_created": result.backup_created,
+        "model": result.model,
+        "aborted": result.aborted,
+    })
+
+
+@agent_bp.delete("/api/senses/<int:entry_id>")
+def delete_sense_entry(entry_id: int):
+    settings: Settings = current_app.config["SETTINGS"]
+    store = SensesStore(settings.workspace_root)
+    deleted, remaining = store.delete_entry(entry_id)
+    if not deleted:
+        return jsonify({"error": f"Lesson #{entry_id} not found."}), 404
+    return jsonify({"deleted": True, "id": entry_id, "count": remaining})
+
+
+@agent_bp.delete("/api/senses")
+def clear_senses():
+    settings: Settings = current_app.config["SETTINGS"]
+    store = SensesStore(settings.workspace_root)
+    cleared_count = store.clear(create_backup=True)
+    return jsonify({
+        "cleared": True,
+        "cleared_count": cleared_count,
+        "backup_created": cleared_count > 0,
+    })
+
+
+@agent_bp.get("/api/malfunctions")
+def get_malfunctions():
+    settings: Settings = current_app.config["SETTINGS"]
+    if not settings.agent_malfunction_at_work:
+        return jsonify({"enabled": False, "entries": [], "count": 0})
+    store = MalfunctionStore(settings.workspace_root)
+    entries = store.entries()
+    return jsonify({
+        "enabled": True,
+        "entries": entries,
+        "count": len(entries),
+    })
+
+
+@agent_bp.get("/api/malfunctions/export-md")
+def export_malfunctions_markdown():
+    settings: Settings = current_app.config["SETTINGS"]
+    if not settings.agent_malfunction_at_work:
+        return jsonify({"error": "malfunction_at_work is disabled in config.yaml."}), 403
+    store = MalfunctionStore(settings.workspace_root)
+    entries = store.entries()
+    return jsonify({
+        "markdown": store.export_markdown(entries),
+        "count": len(entries),
+    })
+
+
+@agent_bp.delete("/api/malfunctions")
+def clear_malfunctions():
+    settings: Settings = current_app.config["SETTINGS"]
+    if not settings.agent_malfunction_at_work:
+        return jsonify({"error": "malfunction_at_work is disabled in config.yaml."}), 403
+    store = MalfunctionStore(settings.workspace_root)
+    cleared_count = store.clear()
+    return jsonify({"cleared": True, "cleared_count": cleared_count})

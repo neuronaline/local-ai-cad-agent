@@ -1271,26 +1271,59 @@ def _run_model(
             err_detail = (stderr or stdout).strip()
             raw_lines = err_detail.splitlines()
             lines: list[str] = []
-            capture_next = False
+            echo_lines: list[str] = []
+            assertion_cont_remaining = 0
+            noise_trace_re = re.compile(
+                r"trace:\s*called\s+by\s+'(?:let|if|for|assert|children|union|difference|intersection|echo|_[A-Za-z0-9_]*)'",
+                re.IGNORECASE,
+            )
             for line in raw_lines:
                 low = line.lower()
-                if any(k in low for k in ("error", "warning", "syntax", "can't", "cgal", "expr:")):
+                stripped = line.strip()
+                if assertion_cont_remaining > 0:
+                    if low.startswith(
+                        ("trace:", "error:", "warning:", "echo:", "geometries in cache:", "current top level")
+                    ):
+                        assertion_cont_remaining = 0
+                    else:
+                        lines.append(line)
+                        assertion_cont_remaining -= 1
+                        if " in file " in low:
+                            assertion_cont_remaining = 0
+                        continue
+                if stripped.upper().startswith("ECHO:"):
+                    if len(echo_lines) < 6:
+                        echo_lines.append(line)
+                    continue
+                if low.startswith(("cgal polyhedrons in cache:", "cgal cache size in bytes:")):
+                    continue
+                if any(k in low for k in ("error", "warning", "syntax", "can't", "cgal", "expr:", "assertion")):
                     lines.append(line)
-                    capture_next = "assertion" in low and "failed" in low
-                elif capture_next:
-                    lines.append(line)
-                    capture_next = False
-                elif "trace:" in low and "model.scad" in low:
-                    lines.append(line)
-            summary = "\n".join(lines[:25]) if lines else err_detail[-1000:]
+                    if "assertion" in low and "failed" in low and " in file " not in low:
+                        assertion_cont_remaining = 6
+                elif "trace:" in low and ("model.scad" in low or "bosl2/" in low or "called by" in low):
+                    if "model.scad" in low or not noise_trace_re.search(line):
+                        lines.append(line)
+            combined_lines = (lines + echo_lines)[:25]
+            summary = "\n".join(combined_lines) if combined_lines else err_detail[-1000:]
             raise RuntimeError(f"OpenSCAD execution failed:\n{summary or 'OpenSCAD produced no output or an empty STL.'}")
 
     compiler_warnings: list[dict[str, Any]] = []
+    echo_output: list[str] = []
     if needs_compile:
         seen_warn: set[tuple[str, int | None]] = set()
+        seen_echo: set[str] = set()
         for line in (stderr or "").splitlines():
             line_s = line.strip()
-            if "warning:" in line_s.lower():
+            if line_s.upper().startswith("ECHO:"):
+                echo_val = line_s[5:].strip()
+                if echo_val:
+                    if len(echo_val) > 120:
+                        echo_val = echo_val[:119].rstrip() + "…"
+                    if echo_val not in seen_echo and len(echo_output) < 12:
+                        seen_echo.add(echo_val)
+                        echo_output.append(echo_val)
+            elif "warning:" in line_s.lower():
                 lineno: int | None = None
                 if "in file " in line_s.lower():
                     m_line = re.search(r"model\.scad,\s*line\s+(\d+)", line_s, re.IGNORECASE)
@@ -1308,6 +1341,9 @@ def _run_model(
         seeded_warnings = settings.get("compiler_warnings")
         if isinstance(seeded_warnings, list):
             compiler_warnings = [w for w in seeded_warnings if isinstance(w, dict)]
+        seeded_echo = settings.get("echo_output")
+        if isinstance(seeded_echo, list):
+            echo_output = [str(e) for e in seeded_echo if isinstance(e, str)][:12]
 
     preview_bytes = preview_stl.read_bytes()
     preview_sha256 = hashlib.sha256(preview_bytes).hexdigest()
@@ -1316,6 +1352,7 @@ def _run_model(
     vertices, triangles = load_stl(preview_stl)
     metrics = _mesh_metrics(vertices, triangles)
     metrics["compiler_warnings"] = compiler_warnings
+    metrics["echo_output"] = echo_output
     dims = metrics["dimensions_mm"]
 
     if not metrics["is_valid"] or metrics["solid_count"] < 1 or metrics["volume_mm3"] <= 0:

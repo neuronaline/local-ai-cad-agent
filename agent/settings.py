@@ -189,6 +189,9 @@ class Settings:
     # alias ``log_mode: errors`` resolves to "off" plus
     # ``agent_debug_log_tool_errors`` (see ``_validate_log_activity``).
     agent_log_mode: str = "off"
+    agent_came_to_my_senses: bool = True
+    agent_malfunction_at_work: bool = False
+    agent_senses_compact_model: str = ""
     # ── Review rendering settings (used by cad_build) ──
     # Multi-view rasterisation is the canonical eight-view + contact-sheet
     # output of ``cad_build``. The structured verdict (the
@@ -656,6 +659,9 @@ def load_settings(project_root: Path | None = None) -> Settings:
             "log_mode",
             "max_concurrent_runs",
             "max_parallel_builds",
+            "came_to_my_senses",
+            "malfunction_at_work",
+            "senses_compact_model",
         },
         "agent",
     )
@@ -877,6 +883,13 @@ def load_settings(project_root: Path | None = None) -> Settings:
         agent_debug_log_tool_errors=agent_debug_log_tool_errors,
         agent_log_tool_activity=agent_log_tool_activity,
         agent_log_mode=agent_log_mode,
+        agent_came_to_my_senses=_strict_bool(
+            agent.get("came_to_my_senses", True), "agent.came_to_my_senses"
+        ),
+        agent_malfunction_at_work=_strict_bool(
+            agent.get("malfunction_at_work", False), "agent.malfunction_at_work"
+        ),
+        agent_senses_compact_model=str(agent.get("senses_compact_model") or "").strip(),
         review_render_workers=_positive_int(
             review.get("render_workers", 4), "review.render_workers"
         ),

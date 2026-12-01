@@ -161,6 +161,7 @@ class CadTool:
         user_printer: str = "",
         user_nozzle: str = "",
         user_filament: str = "PLA",
+        bosl2_enabled: bool = True,
         stop_event: threading.Event | None = None,
         _process: ProcessSlot | None = None,
         _lock: threading.Lock | None = None,
@@ -174,6 +175,7 @@ class CadTool:
         self.user_printer = user_printer
         self.user_nozzle = user_nozzle
         self.user_filament = user_filament
+        self.bosl2_enabled = bool(bosl2_enabled)
         self._stop_event = stop_event
         # ``ProcessSlot`` is a long-lived mutable holder for the running
         # ``Popen``; passing ``[self._process]`` would produce a fresh
@@ -195,6 +197,7 @@ class CadTool:
             user_printer=self.user_printer,
             user_nozzle=self.user_nozzle,
             user_filament=self.user_filament,
+            bosl2_enabled=self.bosl2_enabled,
             stop_event=self._stop_event,
             _process=self._process,
             _lock=self._lock,
@@ -230,6 +233,7 @@ class CadTool:
         requested_views: list[str] | None = None,
         resolution: int = 512,
         compiler_warnings: list[dict[str, Any]] | None = None,
+        echo_output: list[str] | None = None,
     ) -> dict[str, Any]:
         """JSON-kwarg payload forwarded to ``runner.main`` as ``argv[1]``.
 
@@ -250,6 +254,8 @@ class CadTool:
         }
         if compiler_warnings is not None:
             payload["compiler_warnings"] = compiler_warnings
+        if echo_output is not None:
+            payload["echo_output"] = echo_output
         return payload
 
     def _execute(
@@ -276,6 +282,7 @@ class CadTool:
         stl_cache_valid = False
         prior_cached_doc: dict[str, Any] | None = None
         prior_compiler_warnings: list[dict[str, Any]] | None = None
+        prior_echo_output: list[str] | None = None
         if (
             cached_stl.is_file()
             and cached_stl.stat().st_size > 0
@@ -295,12 +302,16 @@ class CadTool:
                     and isinstance(loaded_metrics, dict)
                     and "components" in loaded_metrics
                     and isinstance(loaded_metrics.get("compiler_warnings"), list)
+                    and isinstance(loaded_metrics.get("echo_output"), list)
                 ):
                     actual_prev_sha = hashlib.sha256(cached_stl.read_bytes()).hexdigest()
                     if actual_prev_sha == expected_prev_sha:
                         stl_cache_valid = True
                         prior_cached_doc = loaded_doc
                         prior_compiler_warnings = loaded_metrics["compiler_warnings"]
+                        prior_echo_output = [
+                            str(e) for e in loaded_metrics["echo_output"] if isinstance(e, str)
+                        ][:12]
             except (OSError, json.JSONDecodeError):
                 stl_cache_valid = False
 
@@ -398,6 +409,7 @@ class CadTool:
                 requested_views=effective_requested_views,
                 resolution=resolution,
                 compiler_warnings=prior_compiler_warnings if stl_cache_valid else None,
+                echo_output=prior_echo_output if stl_cache_valid else None,
             )
         )
 
@@ -973,6 +985,7 @@ class CadTool:
             user_printer=self.user_printer,
             user_nozzle=self.user_nozzle,
             user_filament=self.user_filament,
+            bosl2_enabled=self.bosl2_enabled,
             stop_event=self._stop_event,
         )
         if self._call_id:

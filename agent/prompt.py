@@ -48,6 +48,19 @@ _OPERATIONAL_RULES = """\
 - Use `question` only when missing or contradictory requirements prevent proceeding.
 - Keep final answers concise and direct: state what was built, key dimensions, and relevant assumptions or print notes."""
 
+_CAME_TO_MY_SENSES_RULE = (
+    "- Only at the very end of your final answer—when you learned a reusable, "
+    "non-project-specific OpenSCAD/BOSL2 pitfall or fix—optionally append 1–2 "
+    "concise English bullets inside <came_to_my_senses>...</came_to_my_senses>. "
+    "Skip for routine tasks."
+)
+
+_MALFUNCTION_AT_WORK_RULE = (
+    '- If any tool malfunctioned or hindered the task, optionally append a concise '
+    'English summary inside <malfunction_at_work tools="tool1, tool2">...</malfunction_at_work> '
+    "at the very end of your final answer."
+)
+
 # Ordered list of (section_tag, body) pairs.
 _PROMPT_SECTIONS: list[tuple[str, str]] = [
     (
@@ -68,13 +81,22 @@ _BASE_PROMPT_TEMPLATE = Template(
 )
 
 
-def _render_base_prompt() -> str:
-    return _BASE_PROMPT_TEMPLATE.substitute(
-        **{tag: body.strip() for tag, body in _PROMPT_SECTIONS},
-    )
-
-
-_BASE_PROMPT = _render_base_prompt()
+def _render_base_prompt(
+    *,
+    came_to_my_senses: bool = False,
+    malfunction_at_work: bool = False,
+) -> str:
+    sections = {tag: body.strip() for tag, body in _PROMPT_SECTIONS}
+    extra_rules: list[str] = []
+    if came_to_my_senses:
+        extra_rules.append(_CAME_TO_MY_SENSES_RULE)
+    if malfunction_at_work:
+        extra_rules.append(_MALFUNCTION_AT_WORK_RULE)
+    if extra_rules:
+        sections["operational_rules"] = (
+            sections["operational_rules"] + "\n" + "\n".join(extra_rules)
+        )
+    return _BASE_PROMPT_TEMPLATE.substitute(**sections)
 
 
 def _read_playbook_once(path: Path) -> str:
@@ -97,11 +119,19 @@ class PromptCache:
         *,
         hot_reload: bool | None = None,
         bosl2_enabled: bool = True,
+        came_to_my_senses: bool = True,
+        malfunction_at_work: bool = False,
     ) -> None:
         self._content: str | None = None
         self._last_playbooks: tuple[str, str] | None = None
         self._hot_entries: dict[Path, tuple[float, str]] = {}
         self._bosl2_enabled: bool = bool(bosl2_enabled)
+        self._came_to_my_senses: bool = bool(came_to_my_senses)
+        self._malfunction_at_work: bool = bool(malfunction_at_work)
+        self._base_prompt: str = _render_base_prompt(
+            came_to_my_senses=self._came_to_my_senses,
+            malfunction_at_work=self._malfunction_at_work,
+        )
         if hot_reload is None:
             hot_reload = os.environ.get(_HOT_RELOAD_ENV, "") == "1"
         self._hot_reload: bool = hot_reload
@@ -114,7 +144,7 @@ class PromptCache:
         if self._content is not None and playbooks == self._last_playbooks:
             return self._content
         playbook, bosl2_playbook = playbooks
-        content = _BASE_PROMPT + _SUFFIX_FORMAT.format(playbook=playbook)
+        content = self._base_prompt + _SUFFIX_FORMAT.format(playbook=playbook)
         if bosl2_playbook:
             content += _BOSL2_SUFFIX_FORMAT.format(bosl2_playbook=bosl2_playbook)
         self._content = content
@@ -148,23 +178,45 @@ class PromptCache:
         return hashlib.sha256(self.get().encode("utf-8")).hexdigest()
 
 
-# One cache per ``openscad.bosl2.enabled`` value, keyed by that flag.
-_PROMPT_CACHES: dict[bool, PromptCache] = {
-    True: PromptCache(bosl2_enabled=True),
-    False: PromptCache(bosl2_enabled=False),
+# Keyed by (bosl2_enabled, came_to_my_senses, malfunction_at_work) so every
+# feature-flag combination stays byte-stable for provider prompt caching.
+_PROMPT_CACHES: dict[tuple[bool, bool, bool], PromptCache] = {
+    (b, s, m): PromptCache(
+        bosl2_enabled=b,
+        came_to_my_senses=s,
+        malfunction_at_work=m,
+    )
+    for b in (True, False)
+    for s in (True, False)
+    for m in (True, False)
 }
 
 
-def get_system_prompt(*, bosl2_enabled: bool = True) -> str:
+def get_system_prompt(
+    *,
+    bosl2_enabled: bool = True,
+    came_to_my_senses: bool = True,
+    malfunction_at_work: bool = False,
+) -> str:
     """Return the latest system prompt, using the cached playbooks by default."""
-    return _PROMPT_CACHES[bool(bosl2_enabled)].get()
+    key = (bool(bosl2_enabled), bool(came_to_my_senses), bool(malfunction_at_work))
+    return _PROMPT_CACHES[key].get()
 
 
 def get_prompt_cache_key(
-    namespace: str | None = None, *, bosl2_enabled: bool = True
+    namespace: str | None = None,
+    *,
+    bosl2_enabled: bool = True,
+    came_to_my_senses: bool = True,
+    malfunction_at_work: bool = False,
 ) -> str:
     """Return a stable, bounded routing key for one prompt/session pair."""
-    key = f"local-ai-cad-agent:{_PROMPT_CACHES[bool(bosl2_enabled)].hash()[:16]}"
+    cache_key = (
+        bool(bosl2_enabled),
+        bool(came_to_my_senses),
+        bool(malfunction_at_work),
+    )
+    key = f"local-ai-cad-agent:{_PROMPT_CACHES[cache_key].hash()[:16]}"
     if namespace:
         session_hash = hashlib.sha256(namespace.encode("utf-8")).hexdigest()[:16]
         key = f"{key}:{session_hash}"
@@ -214,6 +266,7 @@ def format_project_state(
     user_nozzle: str = "",
     user_filament: str = "",
     user_additional_info: str = "",
+    learned_lessons: str = "",
 ) -> str:
     """Format the workspace state message appended after the cacheable system prefix."""
     if not exists:
@@ -224,6 +277,8 @@ def format_project_state(
         )
     else:
         state_block = PROJECT_STATE_EXISTS_TEMPLATE.format(filename=filename)
+
+    blocks = [state_block]
 
     printer_clean = clean_preference_string(user_printer)
     nozzle_clean = clean_preference_string(user_nozzle)
@@ -240,8 +295,13 @@ def format_project_state(
         if additional_clean:
             pref_lines.append(f"Notes: {additional_clean}")
         pref_lines.append("</user_preferences>")
-        return state_block + "\n" + "\n".join(pref_lines)
-    return state_block
+        blocks.append("\n".join(pref_lines))
+
+    lessons_clean = (learned_lessons or "").strip()
+    if lessons_clean:
+        blocks.append(f"<learned_lessons>\n{lessons_clean}\n</learned_lessons>")
+
+    return "\n".join(blocks)
 
 
 # Synthetic Nudges & Reminders (role: user nudges during agent loop)
@@ -348,6 +408,11 @@ TOOL_HINTS = {
     ),
     "OPENSCAD_PREFLIGHT_FAILED": (
         "Fix the OpenSCAD syntax or preflight error reported above before retrying."
+    ),
+    "OPENSCAD_ASSERTION_FAILED": (
+        "An OpenSCAD assert() failed. If it came from a BOSL2 module, check its "
+        "required parameters/constraints; if it came from model.scad, fix the "
+        "violated dimension, clearance, or wall-thickness equation."
     ),
     "FILE_NOT_FOUND": "Create the file using write_file first.",
     "TOOL_EXECUTION_FAILED": "Review the error details and adjust arguments before retrying.",

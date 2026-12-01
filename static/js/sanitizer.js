@@ -100,6 +100,20 @@ export function stripToolCallTags(text, { trim = true } = {}) {
     cleaned = cleaned.replace(/\[TOOL_CALLS\].*?(?:\[\/TOOL_CALLS\]|$)/gs, '');
   }
   cleaned = cleaned.replace(/<\/?(?:function|parameter|tool_call)[^>]*>/g, '');
+  if (/came_to_my_senses|malfunction_at_work/i.test(cleaned)) {
+    cleaned = cleaned.replace(
+      /<\s*came_to_my_senses\b[^>]*?(?:\/>|>.*?(?:<\s*\/\s*came_to_my_senses\s*>|$))/gis,
+      '',
+    );
+    cleaned = cleaned.replace(
+      /<\s*malfunction_at_work\b[^>]*?(?:\/>|>.*?(?:<\s*\/\s*malfunction_at_work\s*>|$))/gis,
+      '',
+    );
+    cleaned = cleaned.replace(
+      /<\s*\/\s*(?:came_to_my_senses|malfunction_at_work)\s*>/gi,
+      '',
+    );
+  }
   return trim ? cleaned.trim() : cleaned;
 }
 

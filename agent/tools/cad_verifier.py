@@ -17,6 +17,7 @@ from typing import Any
 from agent.llm_base import RequestCancelled
 from agent.print_advisor import parse_nozzle_spec, parse_printer_spec
 from agent.revisions import MODEL_FILENAME, model_is_built
+from agent.tools.bosl2_index import lookup_bosl2_hints
 from agent.tools.cad_scripts.renderer import load_stl
 from agent.tools.cad_scripts.runner import mesh_metrics
 from agent.tools.file_tool import OpenScadPreflight
@@ -163,6 +164,7 @@ class CadVerifier:
         user_printer: str = "",
         user_nozzle: str = "",
         user_filament: str = "PLA",
+        bosl2_enabled: bool = True,
         stop_event: threading.Event | None = None,
     ) -> None:
         self.project_dir = project_dir.resolve()
@@ -170,6 +172,7 @@ class CadVerifier:
         self.user_printer = user_printer
         self.user_nozzle = user_nozzle
         self.user_filament = user_filament
+        self.bosl2_enabled = bool(bosl2_enabled)
         self._call_id = ""
         self._stop_event = stop_event
 
@@ -180,6 +183,7 @@ class CadVerifier:
             user_printer=self.user_printer,
             user_nozzle=self.user_nozzle,
             user_filament=self.user_filament,
+            bosl2_enabled=self.bosl2_enabled,
             stop_event=self._stop_event,
         )
         verifier._call_id = call_id or ""
@@ -257,6 +261,7 @@ class CadVerifier:
                 preview_path,
                 is_assembly=bool(code_meta.get("is_assembly")),
                 precomputed_metrics=precomputed_metrics,
+                model_code=model_code,
             )
 
         all_findings = code_findings + build_findings + mesh_findings
@@ -697,6 +702,7 @@ class CadVerifier:
         stl_path: Path,
         is_assembly: bool = False,
         precomputed_metrics: dict[str, Any] | None = None,
+        model_code: str = "",
     ) -> tuple[list[Finding], dict[str, Any]]:
         findings: list[Finding] = []
         self._check_cancelled()
@@ -812,25 +818,42 @@ class CadVerifier:
         triangle_count = int(cached_metrics.get("triangle_count", 0))
 
         # 0. OpenSCAD compiler diagnostics captured during execution
+        compiler_warnings_list = cached_metrics.get("compiler_warnings", [])
+        verifier_model_code = model_code if len(model_code) <= 100_000 else ""
+        if compiler_warnings_list and not verifier_model_code:
+            model_src_path = self.project_dir / MODEL_FILENAME
+            if model_src_path.is_file():
+                try:
+                    if model_src_path.stat().st_size <= 100_000:
+                        verifier_model_code = model_src_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    verifier_model_code = ""
         seen_cw: set[tuple[str, int | None]] = set()
-        for cw in cached_metrics.get("compiler_warnings", []):
+        for cw in compiler_warnings_list:
             msg = str(cw.get("message", "")).strip()
             lineno = cw.get("line")
             if not msg or (msg, lineno) in seen_cw:
                 continue
             seen_cw.add((msg, lineno))
             msg_lower = msg.lower()
+            bosl2_sig_hints = (
+                lookup_bosl2_hints(msg, model_code=verifier_model_code, limit=1)
+                if self.bosl2_enabled
+                else []
+            )
             if re.search(
                 r"ignoring unknown (?:variable|module|function)\b|can'?t open (?:library|include file)\b|cannot open (?:library|include file)\b|failed to open (?:library|include)\b",
                 msg_lower,
             ):
                 symbol_m = re.search(r"unknown (?:variable|module|function) '([^']+)'", msg_lower)
-                if symbol_m and symbol_m.group(1) in _BOSL2_HINT_SYMBOLS:
+                if bosl2_sig_hints:
+                    bosl2_hint: str | None = bosl2_sig_hints[0]
+                elif self.bosl2_enabled and symbol_m and symbol_m.group(1) in _BOSL2_HINT_SYMBOLS:
                     bosl2_hint = (
                         "Include <BOSL2/std.scad> (and the relevant BOSL2 sub-library such as threading.scad, "
                         "screws.scad, gears.scad, or joiners.scad) at the top of model.scad."
                     )
-                elif "bosl2/" in msg_lower:
+                elif self.bosl2_enabled and "bosl2/" in msg_lower:
                     bosl2_hint = "Fix the BOSL2 include path (case-sensitive), e.g. include <BOSL2/std.scad>."
                 else:
                     bosl2_hint = None
@@ -854,6 +877,7 @@ class CadVerifier:
                         message=f"OpenSCAD compiler warning: {msg}",
                         line=lineno,
                         impact="OpenSCAD reported geometry/manifold warning during CSG evaluation.",
+                        suggestion=bosl2_sig_hints[0] if bosl2_sig_hints else None,
                     )
                 )
 

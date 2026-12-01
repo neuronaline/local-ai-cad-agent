@@ -38,6 +38,7 @@ EPS = 0.01;   // Boolean cutter/union overlap clearance
   - Overshoot `difference()` cutters by `EPS` on both sides to prevent coplanar faces.
   - Overlap adjoining solids in `union()` by `EPS` (avoid flush zero-overlap contact).
   - Wrap multiple base solids in an explicit `union()` as the first child of `difference()`.
+- **Self-checks:** Use `assert(cond, "msg");` and `echo(key=val);` to guard critical bores, clearances, and wall thicknesses; both surface directly in `cad_build` output.
 
 ## 4. Minimal Helpers
 

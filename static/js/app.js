@@ -96,6 +96,8 @@ const imageModalClose = document.querySelector('#image-modal-close');
 
 const appConfig = JSON.parse(document.querySelector('#app-config')?.textContent || '{}');
 const showInfoMessages = appConfig.showInfoMessages ?? true;
+const cameToMySensesEnabled = appConfig.cameToMySensesEnabled ?? true;
+const malfunctionAtWorkEnabled = appConfig.malfunctionAtWorkEnabled ?? false;
 const currentProject = appConfig.projectName || '';
 const TAB_CLIENT_ID = 'client_' + Math.random().toString(36).slice(2, 10);
 const viewer = new CadViewer(document.querySelector('#viewer'), document.querySelector('#dimensions'), appConfig);
@@ -1945,6 +1947,36 @@ const COMMANDS = [
   },
 ];
 
+if (cameToMySensesEnabled) {
+  COMMANDS.push({
+    name: '/senses',
+    args: '[list | compact | delete <id> | clear]',
+    desc: 'View, compact, or manage saved OpenSCAD/BOSL2 lessons',
+    iconSvg: '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.3h6c0-1 .4-1.8 1-2.3A7 7 0 0 0 12 2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    action: () => {
+      message.value = '/senses ';
+      autoResizeMessage();
+      message.focus();
+      closeSlashPopup();
+    },
+  });
+}
+
+if (malfunctionAtWorkEnabled) {
+  COMMANDS.push({
+    name: '/malfunctions',
+    args: '[list | clear | export-md]',
+    desc: 'View, clear, or export recorded tool malfunction reports',
+    iconSvg: '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    action: () => {
+      message.value = '/malfunctions ';
+      autoResizeMessage();
+      message.focus();
+      closeSlashPopup();
+    },
+  });
+}
+
 let visibleCommands = [];
 let slashSelectedIndex = 0;
 
@@ -2020,6 +2052,199 @@ async function executeResetContext() {
   }
 }
 
+function escapeMarkdownAnglesOutsideCode(text) {
+  return String(text || '').replace(/(`+)([\s\S]*?)\1|[<>]/g, (match, ticks) => {
+    if (ticks) return match;
+    return match === '<' ? '&lt;' : '&gt;';
+  });
+}
+
+function wrapMarkdownCodeFence(content, lang = 'markdown') {
+  const matches = String(content || '').match(/`+/g) || [];
+  const maxRun = matches.reduce((max, s) => Math.max(max, s.length), 0);
+  const fence = '`'.repeat(Math.max(3, maxRun + 1));
+  return `${fence}${lang}\n${content}\n${fence}`;
+}
+
+async function executeSensesCommand(argsText) {
+  if (!cameToMySensesEnabled) {
+    addMessage('`came_to_my_senses` is disabled in `config.yaml`.', 'info');
+    scrollFeedToBottom(true);
+    return;
+  }
+  const parts = String(argsText || '').trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || 'list').toLowerCase();
+
+  try {
+    if (sub === 'list') {
+      const data = await api('/api/senses');
+      const entries = Array.isArray(data?.entries) ? data.entries : [];
+      if (!entries.length) {
+        addMessage(
+          '**Saved SCAD Lessons (0)**\n\nNo lessons saved yet. Verified builds will automatically capture generalizable OpenSCAD/BOSL2 tips when learned.',
+          'agent',
+        );
+        scrollFeedToBottom(true);
+        return;
+      }
+      const warnAt = data?.warn_threshold ?? 20;
+      const autoAt = data?.auto_compact_threshold ?? 30;
+      const lines = [`**Saved SCAD Lessons (${entries.length})**`];
+      if (data?.compacting) {
+        lines.push('\n> Background compaction is currently running.');
+      } else if (entries.length >= warnAt) {
+        lines.push(`\n> Tip: You have ${entries.length} lessons (auto-compact triggers at ${autoAt}). Run \`/senses compact\` anytime to tighten them.`);
+      }
+      lines.push('');
+      for (const item of entries) {
+        const modelSuffix = item.model ? ` (\`${item.model}\`)` : '';
+        lines.push(`- **#${item.id}:** ${escapeMarkdownAnglesOutsideCode(item.lesson)}${modelSuffix}`);
+      }
+      lines.push('\n_Manage with `/senses compact`, `/senses delete <id>`, or `/senses clear`._');
+      addMessage(lines.join('\n'), 'agent');
+      scrollFeedToBottom(true);
+      return;
+    }
+
+    if (sub === 'compact') {
+      addMessage('Compacting saved SCAD lessons…', 'info');
+      scrollFeedToBottom(true);
+      const body = {};
+      const activeKey = getActiveModelKey();
+      const activeEffort = getActiveReasoningEffort();
+      if (activeKey) body.model_key = activeKey;
+      if (activeEffort) body.reasoning_effort = activeEffort;
+      const res = await api('/api/senses/compact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (res?.aborted) {
+        addMessage('Compaction skipped because saved SCAD lessons were cleared while compacting.', 'info');
+      } else if ((res?.before_count ?? 0) === 0) {
+        addMessage('**Saved SCAD Lessons:** No saved lessons to compact.', 'agent');
+      } else {
+        const modelNote = res?.model ? ` using \`${res.model}\`` : '';
+        const backupNote = res?.backup_created ? ' Backup written to `senses.json.bak`.' : '';
+        addMessage(
+          `**SCAD Lessons Compacted:** ${res?.before_count ?? 0} → ${res?.after_count ?? 0}${modelNote}.${backupNote}`,
+          'agent',
+        );
+      }
+      scrollFeedToBottom(true);
+      return;
+    }
+
+    if (sub === 'delete' || sub === 'rm' || sub === 'remove') {
+      const rawId = String(parts[1] || '').replace(/^#/, '');
+      if (parts.length !== 2 || !/^\d+$/.test(rawId)) {
+        addMessage('Usage: `/senses delete <id>` (run `/senses list` to see IDs).', 'error', { retryable: false });
+        scrollFeedToBottom(true);
+        return;
+      }
+      const id = Number(rawId);
+      if (!Number.isSafeInteger(id) || id < 1) {
+        addMessage('Usage: `/senses delete <id>` (run `/senses list` to see IDs).', 'error', { retryable: false });
+        scrollFeedToBottom(true);
+        return;
+      }
+      const res = await api(`/api/senses/${id}`, { method: 'DELETE' });
+      addMessage(`Deleted SCAD lesson #${id} (${res?.count ?? 0} remaining).`, 'info');
+      scrollFeedToBottom(true);
+      return;
+    }
+
+    if (sub === 'clear') {
+      const proceed = window.confirm(
+        'Clear all saved SCAD lessons from senses.json?\n\nA safety backup will be saved to senses.json.bak.',
+      );
+      if (!proceed) return;
+      const res = await api('/api/senses', { method: 'DELETE' });
+      const count = res?.cleared_count ?? 0;
+      const backupSuffix = (res?.backup_created ?? count > 0)
+        ? ' (backup saved to senses.json.bak)'
+        : '';
+      addMessage(`Cleared ${count} saved SCAD lessons${backupSuffix}.`, 'info');
+      scrollFeedToBottom(true);
+      return;
+    }
+
+    addMessage(
+      'Unknown `/senses` subcommand. Use `/senses list`, `/senses compact`, `/senses delete <id>`, or `/senses clear`.',
+      'error',
+      { retryable: false },
+    );
+    scrollFeedToBottom(true);
+  } catch (error) {
+    addMessage(error.message, 'error', { retryable: false });
+    scrollFeedToBottom(true);
+  }
+}
+
+async function executeMalfunctionsCommand(argsText) {
+  if (!malfunctionAtWorkEnabled) {
+    addMessage('`malfunction_at_work` is disabled in `config.yaml`.', 'info');
+    scrollFeedToBottom(true);
+    return;
+  }
+  const parts = String(argsText || '').trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || 'list').toLowerCase();
+
+  try {
+    if (sub === 'list') {
+      const data = await api('/api/malfunctions');
+      const entries = Array.isArray(data?.entries) ? data.entries : [];
+      if (!entries.length) {
+        addMessage('**Tool Malfunction Reports (0)**\n\nNo tool malfunctions recorded.', 'agent');
+        scrollFeedToBottom(true);
+        return;
+      }
+      const lines = [`**Tool Malfunction Reports (${entries.length})**`, ''];
+      for (const item of entries) {
+        const tools = Array.isArray(item.tool_names) && item.tool_names.length
+          ? item.tool_names.map(t => `\`${t}\``).join(', ')
+          : '_unspecified_';
+        const metaParts = [];
+        if (item.model) metaParts.push(`\`${item.model}\``);
+        if (item.timestamp) metaParts.push(`\`${item.timestamp}\``);
+        const meta = metaParts.length ? ` (${metaParts.join(' · ')})` : '';
+        lines.push(`- **#${item.id}** [${tools}]${meta}: ${escapeMarkdownAnglesOutsideCode(item.summary)}`);
+      }
+      lines.push('\n_Use `/malfunctions export-md` for GitHub Issues or `/malfunctions clear` to reset._');
+      addMessage(lines.join('\n'), 'agent');
+      scrollFeedToBottom(true);
+      return;
+    }
+
+    if (sub === 'export-md' || sub === 'export') {
+      const data = await api('/api/malfunctions/export-md');
+      const md = String(data?.markdown || '').trim();
+      addMessage(wrapMarkdownCodeFence(md, 'markdown'), 'agent');
+      scrollFeedToBottom(true);
+      return;
+    }
+
+    if (sub === 'clear') {
+      const proceed = window.confirm('Clear all recorded tool malfunction reports from malfunctions.json?');
+      if (!proceed) return;
+      const res = await api('/api/malfunctions', { method: 'DELETE' });
+      addMessage(`Cleared ${res?.cleared_count ?? 0} tool malfunction reports.`, 'info');
+      scrollFeedToBottom(true);
+      return;
+    }
+
+    addMessage(
+      'Unknown `/malfunctions` subcommand. Use `/malfunctions list`, `/malfunctions export-md`, or `/malfunctions clear`.',
+      'error',
+      { retryable: false },
+    );
+    scrollFeedToBottom(true);
+  } catch (error) {
+    addMessage(error.message, 'error', { retryable: false });
+    scrollFeedToBottom(true);
+  }
+}
+
 function autoResizeMessage() {
   if (!message) return;
   message.style.height = 'auto';
@@ -2082,6 +2307,18 @@ chatForm?.addEventListener('submit', async event => {
     message.value = '';
     autoResizeMessage();
     await executeResetContext();
+    return;
+  }
+  if (/^\/senses(?:\s|$)/i.test(text)) {
+    message.value = '';
+    autoResizeMessage();
+    await executeSensesCommand(text.slice(7));
+    return;
+  }
+  if (/^\/malfunctions(?:\s|$)/i.test(text)) {
+    message.value = '';
+    autoResizeMessage();
+    await executeMalfunctionsCommand(text.slice(13));
     return;
   }
   if (sendToggle) sendToggle.disabled = true;
@@ -2888,6 +3125,13 @@ function connectStream() {
         if (hwNozzle) hwNozzle.value = data.hardware.nozzle || '0.4mm';
         if (hwAdditional) hwAdditional.value = data.hardware.additional_info || '';
         updateHardwarePickerLabel();
+      }
+    },
+    reflection_notice: data => {
+      if (data?.project && data.project !== currentProject) return;
+      if (showInfoMessages && data?.message) {
+        addMessage(data.message, 'info');
+        scrollFeedToBottom();
       }
     },
   };

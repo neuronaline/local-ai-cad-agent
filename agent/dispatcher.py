@@ -15,6 +15,7 @@ import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from agent.activity_log import ActivityLogger
 from agent.io import atomic_write_json
@@ -621,7 +622,24 @@ def process_tool_call(
             )
     except Exception as error:  # noqa: BLE001 - Tool errors are useful LLM context.
         duration_ms = round((time.perf_counter() - tool_start_time) * 1000, 2)
-        result, waiting = tool_failure(name, error), False
+        tool_settings = getattr(tools, "settings", None)
+        failure_kwargs: dict[str, Any] = {}
+        if is_cad_build(name):
+            model_code = ""
+            model_path = project_dir / MODEL_FILENAME
+            if model_path.is_file():
+                try:
+                    if model_path.stat().st_size <= 100_000:
+                        model_code = model_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    model_code = ""
+            failure_kwargs = {
+                "model_code": model_code,
+                "workspace_root": getattr(tool_settings, "workspace_root", None),
+                "bosl2_enabled": bool(getattr(tool_settings, "openscad_bosl2_enabled", True)),
+                "senses_enabled": bool(getattr(tool_settings, "agent_came_to_my_senses", False)),
+            }
+        result, waiting = tool_failure(name, error, **failure_kwargs), False
         if debug_log is not None:
             debug_log(project_dir, call_id, name, error, result)
         if is_cad_build(name):
@@ -655,7 +673,13 @@ def process_tool_call(
                 },
                 run_id=run_id,
             )
-    context_result = compact_for_context(name, result)
+    tool_settings = getattr(tools, "settings", None)
+    context_result = compact_for_context(
+        name,
+        result,
+        workspace_root=getattr(tool_settings, "workspace_root", None),
+        senses_enabled=bool(getattr(tool_settings, "agent_came_to_my_senses", False)),
+    )
     context_content: str | list = context_result
     multimodal = _build_multimodal_for(name, result, project_dir, context_result)
     if multimodal is not None:

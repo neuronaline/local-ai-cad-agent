@@ -136,6 +136,9 @@ agent:
   #   debug:   record rolling trace of LLM requests and tool execution to <project>/.cad-agent/activity.jsonl
   #   dataset: export full untrimmed interaction trajectories to trajectories/<run_id>.jsonl
   log_mode: errors
+  came_to_my_senses: true       # Capture reusable OpenSCAD/BOSL2 lessons globally across projects (<workspace>/.cad-agent/senses.json)
+  malfunction_at_work: false    # Opt-in: let the agent record tool friction/malfunctions for debugging & GitHub Issues (<workspace>/.cad-agent/malfunctions.json)
+  senses_compact_model: ""      # Optional <provider>:<model> override for /senses compact & auto-compaction (empty = currently active model)
 
 server:
   host: 127.0.0.1               # Network interface binding (127.0.0.1 for local machine only, 0.0.0.0 for LAN access)
