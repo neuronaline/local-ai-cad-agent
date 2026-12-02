@@ -43,6 +43,7 @@ from agent.llm_base import (
     relocate_tool_images,
     strip_encrypted_reasoning,
 )
+from agent.prompt import NUDGE_CONTINUE
 from agent.settings import Settings
 
 _LOG = logging.getLogger(__name__)
@@ -316,7 +317,7 @@ def convert_messages_to_interactions(
     if steps and steps[-1].get("type") in ("model_output", "thought", "function_call"):
         steps.append({
             "type": "user_input",
-            "content": [{"type": "text", "text": "Continue."}],
+            "content": [{"type": "text", "text": NUDGE_CONTINUE}],
         })
     return system_instruction, steps
 

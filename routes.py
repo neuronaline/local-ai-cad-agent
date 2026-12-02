@@ -33,7 +33,7 @@ from flask import (
     stream_with_context,
 )
 
-from agent.balance import fetch_provider_balance
+from agent.balance import fetch_all_provider_balances, fetch_provider_balance
 from agent.context_info import (
     get_project_context_snapshot,
     resolve_context_limit,
@@ -80,10 +80,12 @@ from agent.revisions import (
 from agent.settings import (
     REASONING_EFFORTS,
     Settings,
+    canonical_provider,
     with_model_selection,
     with_reasoning_effort,
     with_user_preferences,
 )
+from agent.spending import SpendingStore
 
 # 1-128 chars; no path separators, "..", URL/shell-hostile or control
 # characters, and no leading/trailing dot or space.
@@ -539,6 +541,11 @@ def index() -> str:
     return render_template("projects.html", cache_bust=int(time.time()))
 
 
+@projects_bp.get("/spending")
+def spending_page() -> str:
+    return render_template("spending.html", cache_bust=int(time.time()))
+
+
 @projects_bp.get("/api/preflight")
 def preflight():
     return jsonify(_run_preflight(current_app.config["SETTINGS"]))
@@ -623,6 +630,7 @@ def project_view(name: str) -> str:
         return "Project not found.", 404
     settings: Settings = current_app.config["SETTINGS"]
     proj_model_key, proj_effort, has_model = _resolve_project_model_and_effort(project_dir, settings)
+    project_spending = SpendingStore.get_project_summary(settings.workspace_root, name)
     return render_template(
         "index.html",
         project_name=name,
@@ -635,6 +643,7 @@ def project_view(name: str) -> str:
         active_model_key=proj_model_key,
         has_project_model=has_model,
         available_models=_serialize_available_models(settings),
+        project_spending=project_spending,
         user_preferences={
             "printer": settings.user_printer,
             "nozzle": settings.user_nozzle,
@@ -698,7 +707,10 @@ def delete_project(project_name: str):
             runner.stop(project_name)
         if runner.has_active_state_for(project_name):
             return jsonify({"error": "Cannot delete a project with active agent state."}), 409
+        workspace_root = current_app.config["SETTINGS"].workspace_root
+        SpendingStore.ensure_backfilled(workspace_root)
         shutil.rmtree(project_dir)
+        SpendingStore.archive_project(workspace_root, project_name)
         _cleanup_project_resources(project_name, project_dir)
         current_app.config["EVENT_BUS"].publish("project_deleted", {"project": project_name}, transient=True)
     return jsonify({"deleted": True})
@@ -728,6 +740,7 @@ def reset_project(project_name: str):
             return jsonify(
                 {"error": "Cannot reset while an agent task is running."}
             ), 409
+        SpendingStore.ensure_backfilled(current_app.config["SETTINGS"].workspace_root)
         removed = runner.clear_history(project_dir)
         context_snapshot = get_project_context_snapshot(
             project_dir,
@@ -772,10 +785,14 @@ def rename_project(project_name: str):
             metadata_tmp_name = Path(temporary.name).name
             json.dump(metadata, temporary, ensure_ascii=False, indent=2)
         renamed = False
+        spending_renamed = False
         try:
+            SpendingStore.ensure_backfilled(settings.workspace_root)
             project_dir.rename(target)
             renamed = True
             (target / metadata_tmp_name).replace(target / "project.json")
+            SpendingStore.rename_project(settings.workspace_root, project_name, new_name)
+            spending_renamed = True
             _cleanup_project_resources(project_name, project_dir)
             current_app.config["EVENT_BUS"].publish(
                 "project_renamed",
@@ -786,9 +803,15 @@ def rename_project(project_name: str):
             (target if renamed else project_dir).joinpath(metadata_tmp_name).unlink(
                 missing_ok=True
             )
+            if spending_renamed:
+                try:
+                    SpendingStore.rename_project(settings.workspace_root, new_name, project_name)
+                except OSError:
+                    pass
             if renamed and target.exists():
                 try:
                     target.rename(project_dir)
+                    metadata["name"] = project_name
                     _write_project_metadata(project_dir, metadata)
                 except OSError:
                     pass
@@ -932,11 +955,16 @@ def chat_retry():
         if not isinstance(project_dir, Path):
             return project_dir
         _persist_project_selection(project_dir, model_key=model_key, effort=effort)
+        SpendingStore.ensure_backfilled(current_app.config["SETTINGS"].workspace_root)
+        pre_rewind = ConversationStore.load(project_dir)
         last_user_turn = ConversationStore.rewind_to_user_message(
             project_dir, user_index=user_index
         )
         if not last_user_turn:
             return jsonify({"error": "No previous user message found to retry."}), 400
+        post_rewind = ConversationStore.load(project_dir)
+        if AgentRunner.history_has_model_mutation(pre_rewind[len(post_rewind):]):
+            AgentRunner.invalidate_last_model_sha(project_dir)
         context_snapshot = get_project_context_snapshot(
             project_dir,
             current_app.config["SETTINGS"],
@@ -1098,6 +1126,30 @@ def get_provider_balance():
     return jsonify(balance_info)
 
 
+@agent_bp.get("/api/provider/balances")
+def get_all_provider_balances():
+    settings: Settings = current_app.config["SETTINGS"]
+    force_refresh = request.args.get("refresh", "").lower() in ("1", "true", "yes")
+    providers = fetch_all_provider_balances(settings, force_refresh=force_refresh)
+    return jsonify({
+        "providers": providers,
+        "active_provider": canonical_provider(settings.llm_provider),
+    })
+
+
+@agent_bp.get("/api/spending")
+def get_spending():
+    settings: Settings = current_app.config["SETTINGS"]
+    period = request.args.get("period", "all").strip().lower() or "all"
+    try:
+        report = SpendingStore.get_spending_report(
+            settings.workspace_root, period=period
+        )
+    except ValueError as err:
+        return jsonify({"error": str(err)}), 400
+    return jsonify(report)
+
+
 @agent_bp.post("/api/questions/answer")
 def answer_question():
     payload = request.get_json(silent=True) if request.is_json else request.form
@@ -1213,7 +1265,8 @@ def project_history(project_name: str):
     context_snapshot = get_project_context_snapshot(
         project_dir, settings, raw_events=raw_events, allow_network=True
     )
-    return jsonify({"events": events, "context": context_snapshot})
+    spending = SpendingStore.get_project_summary(settings.workspace_root, project_name)
+    return jsonify({"events": events, "context": context_snapshot, "spending": spending})
 
 
 @agent_bp.get("/api/projects/<project_name>/context")

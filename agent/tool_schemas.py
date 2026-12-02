@@ -152,7 +152,10 @@ TOOL_SCHEMAS = [
         "get_view_images",
         TOOL_DESCRIPTIONS["get_view_images"]["description"],
         {
-            "views": _views_property(TOOL_DESCRIPTIONS["get_view_images"]["views"]),
+            "views": _views_property(
+                TOOL_DESCRIPTIONS["get_view_images"]["views"],
+                default=["all"],
+            ),
             "crop": _crop_property(TOOL_DESCRIPTIONS["get_view_images"]["crop"]),
         },
         [],

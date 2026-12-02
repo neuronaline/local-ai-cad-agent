@@ -15,12 +15,13 @@ import math
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 
-from agent.settings import Settings, canonical_provider
+from agent.settings import PROVIDER_LABELS, Settings, canonical_provider
 
 _LOG = logging.getLogger(__name__)
 
@@ -122,6 +123,67 @@ def fetch_provider_balance(
         _balance_cache[target_provider] = (time.monotonic(), result)
 
     return dict(result)
+
+
+def configured_providers(settings: Settings) -> list[str]:
+    """Return distinct canonical providers configured in ``settings`` in display order.
+
+    Places the active primary provider first, followed by any configured
+    fallback provider and any additional providers present in ``available_models``.
+    """
+    providers: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | None) -> None:
+        if not raw or not str(raw).strip():
+            return
+        token = str(raw).strip()
+        if ":" in token:
+            token = token.split(":", 1)[0].strip()
+        canon = canonical_provider(token)
+        if canon and canon not in seen:
+            seen.add(canon)
+            providers.append(canon)
+
+    _add(getattr(settings, "llm_provider", None))
+    _add(getattr(settings, "llm_fallback_provider", None))
+    for option in getattr(settings, "available_models", ()) or ():
+        _add(getattr(option, "provider", None))
+    return providers
+
+
+def fetch_all_provider_balances(
+    settings: Settings,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """Concurrently fetch balance/status info for every configured provider."""
+    providers = configured_providers(settings)
+    if not providers:
+        return []
+
+    def _safe_fetch(provider_name: str) -> dict[str, Any]:
+        try:
+            return fetch_provider_balance(
+                settings, provider=provider_name, force_refresh=force_refresh
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("Failed to fetch balance for provider '%s': %s", provider_name, exc)
+            return {
+                "provider": provider_name,
+                "supported": True,
+                "has_balance_api": False,
+                "status": "error",
+                "label": PROVIDER_LABELS.get(provider_name, provider_name),
+                "currency": "USD",
+                "error": str(exc),
+                "updated_at": _utc_now_iso(),
+            }
+
+    if len(providers) == 1:
+        return [_safe_fetch(providers[0])]
+
+    with ThreadPoolExecutor(max_workers=min(4, len(providers))) as pool:
+        return list(pool.map(_safe_fetch, providers))
 
 
 def _fetch_openrouter_balance(settings: Settings) -> dict[str, Any]:

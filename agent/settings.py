@@ -903,7 +903,11 @@ def load_settings(project_root: Path | None = None) -> Settings:
         ),
         user_printer=str(user_cfg.get("printer") or "").strip(),
         user_nozzle=str(user_cfg.get("nozzle") or "").strip(),
-        user_filament=str(user_cfg.get("filament") or "PLA").strip() or "PLA",
+        user_filament=(
+            str(user_cfg["filament"]).strip()
+            if "filament" in user_cfg and user_cfg["filament"] is not None
+            else "PLA"
+        ),
         user_additional_info=str(user_cfg.get("additional_info") or "").strip(),
         openscad_bosl2_enabled=openscad_bosl2_enabled,
         available_models=tuple(catalog),

@@ -26,7 +26,11 @@ from typing import Any
 import httpx
 
 from agent.activity_log import summarize_llm_messages
-from agent.prompt import TOOL_IMAGE_PROMPT
+from agent.prompt import (
+    NUDGE_CONTINUE,
+    NUDGE_OMITTED_TOOL_IMAGES_SUFFIX,
+    TOOL_IMAGE_PROMPT,
+)
 from agent.settings import Settings, canonical_provider
 
 _LOG = logging.getLogger(__name__)
@@ -584,7 +588,7 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     # Gemini / Vertex AI reject requests ending with a model turn
     if healed_non_system and healed_non_system[-1].get("role") == "assistant":
-        healed_non_system.append({"role": "user", "content": "Continue."})
+        healed_non_system.append({"role": "user", "content": NUDGE_CONTINUE})
 
     return system_messages + healed_non_system
 
@@ -790,10 +794,7 @@ def relocate_tool_images(
     if max_image_batches > 0 and len(emitted_batch_indices) > max_image_batches:
         omitted_msg = {
             "role": "user",
-            "content": (
-                f"{TOOL_IMAGE_PROMPT} "
-                "[Earlier rendered view images omitted to preserve context window.]"
-            ),
+            "content": f"{TOOL_IMAGE_PROMPT} {NUDGE_OMITTED_TOOL_IMAGES_SUFFIX}",
         }
         for stale_idx in emitted_batch_indices[:-max_image_batches]:
             relocated[stale_idx] = dict(omitted_msg)
@@ -816,17 +817,21 @@ def without_images(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
         ]
         if len(text_parts) != len(content):
             removed = True
-            if (
-                message.get("role") == "user"
-                and len(text_parts) == 1
-                and text_parts[0].get("type") == "text"
-                and text_parts[0].get("text") == TOOL_IMAGE_PROMPT
-            ):
-                # This user turn exists only to carry a tool render. If the
-                # provider rejects images, keep the preceding tool result as
-                # the final turn instead of leaving a false instruction to
-                # inspect an attachment that no longer exists.
-                continue
+            if message.get("role") == "user":
+                # Strip the tool-render inspection prompt whenever images are removed,
+                # even if normalize_messages() merged it with a trailing synthetic nudge.
+                non_prompt_parts = [
+                    part
+                    for part in text_parts
+                    if not (
+                        part.get("type") == "text"
+                        and part.get("text") == TOOL_IMAGE_PROMPT
+                    )
+                ]
+                if len(non_prompt_parts) != len(text_parts):
+                    if not non_prompt_parts:
+                        continue
+                    text_parts = non_prompt_parts
             message["content"] = text_parts or "An attached image was unavailable."
         stripped.append(message)
     return stripped, removed
@@ -2262,6 +2267,14 @@ class FallbackChatClient(BaseLLMClient):
         self.last_usage = None
         self.last_image_fallback_used = False
         self.preserve_reasoning = False
+        self.last_provider = canonical_provider(primary.settings.llm_provider)
+        self.last_model_key = self._provider_model_key(primary.settings.llm_provider)
+
+    def _provider_model_key(self, provider_slug: str) -> str:
+        """Resolve the canonical ``<provider>:<model>`` key for a given inner provider."""
+        canon = canonical_provider(provider_slug)
+        model = str(getattr(self.settings, f"{canon}_model", "") or self.settings.llm_model).strip()
+        return f"{canon}:{model}" if model else canon
 
     def _sync_state(self) -> None:
         """Mirror per-call state onto both inner clients."""
@@ -2298,13 +2311,19 @@ class FallbackChatClient(BaseLLMClient):
         logger = getattr(self, "activity_logger", None)
         if logger is None:
             return
+        fallback_canon = canonical_provider(self._fallback_label)
+        fallback_model = getattr(
+            self._fallback.settings,
+            f"{fallback_canon}_model",
+            self._fallback.settings.llm_model,
+        )
         logger.log(
             "llm_fallback",
             {
                 "from_provider": self._primary.settings.llm_provider,
                 "from_model": self._primary.settings.llm_model,
                 "to_provider": self._fallback_label,
-                "to_model": self._fallback.settings.llm_model,
+                "to_model": fallback_model,
                 "primary_error_type": type(primary_error).__name__,
                 "primary_error": str(primary_error),
             },
@@ -2338,6 +2357,8 @@ class FallbackChatClient(BaseLLMClient):
     ):
         self._sync_state()
         primary_attempts, fallback_attempts = self._split_attempts(max_attempts)
+        self.last_provider = canonical_provider(self._primary.settings.llm_provider)
+        self.last_model_key = self._provider_model_key(self._primary.settings.llm_provider)
         try:
             result = self._primary.chat(
                 messages, tools, max_attempts=primary_attempts
@@ -2353,6 +2374,8 @@ class FallbackChatClient(BaseLLMClient):
             self._log_fallback(primary_error)
             if fallback_attempts == 0:
                 raise
+            self.last_provider = canonical_provider(self._fallback_label)
+            self.last_model_key = self._provider_model_key(self._fallback_label)
             try:
                 result = self._fallback.chat(
                     messages, tools, max_attempts=fallback_attempts

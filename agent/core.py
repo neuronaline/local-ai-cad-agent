@@ -9,6 +9,7 @@ tool-call budget is exhausted.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -61,13 +62,19 @@ from agent.print_advisor import (
     validate_profile_universal,
 )
 from agent.prompt import (
+    NUDGE_3MF_MISSING_JSON,
     NUDGE_CAD_FIX_REQUIRED,
+    NUDGE_REASONING_ONLY_3MF,
     NUDGE_REASONING_ONLY_PENDING_CAD,
     NUDGE_REASONING_ONLY_READY,
+    NUDGE_TRUNCATED_REASONING_3MF,
     NUDGE_TRUNCATED_REASONING_PENDING_CAD,
     NUDGE_TRUNCATED_REASONING_READY,
+    format_3mf_validation_failed_nudge,
     format_budget_warning_nudge,
     format_calculation_limit_nudge,
+    format_external_model_edit_nudge,
+    format_preferences_updated_nudge,
     format_project_state,
     format_truncated_tool_call_nudge,
     format_unverified_model_nudge,
@@ -89,10 +96,12 @@ from agent.revisions import (
 )
 from agent.settings import (
     Settings,
+    canonical_provider,
     with_model_selection,
     with_reasoning_effort,
     with_user_preferences,
 )
+from agent.spending import SpendingStore
 from agent.tool_schemas import TOOL_SCHEMAS
 from agent.tools.cad_tool import CadTool
 from agent.tools.file_tool import FileTool
@@ -119,6 +128,8 @@ _MAX_TOTAL_TRUNCATION_CONTINUATIONS = 8
 _CAD_AGENT_DIRNAME = ".cad-agent"
 _RUNS_DIRNAME = "runs"
 _RUN_INPUTS_DIRNAME = "inputs"
+_STALE_MODEL_SHA = "__rewound__"
+_PREFS_UPDATED_PREFIX = "User hardware/printing preferences were "
 
 _LOG = logging.getLogger(__name__)
 
@@ -637,9 +648,18 @@ class AgentRunner:
             self._reap_locked()
             if self._at_capacity_locked() or project in self._sessions:
                 return None
-            # Persist the user answer BEFORE starting the new thread so
-            # ``_context()`` reads it from the canonical log instead of
-            # racing against this append.
+            # Persist any pending external-edit / preference deltas and the user
+            # answer BEFORE starting the new thread so ``_context()`` reads them
+            # in canonical order (and a subsequent retry rewind preserves deltas).
+            current_prefs = self._prefs_dict(
+                self.settings.user_printer,
+                self.settings.user_nozzle,
+                self.settings.user_filament,
+                self.settings.user_additional_info,
+            )
+            delta_note = self._consume_turn_deltas(project_dir, current_prefs)
+            if delta_note:
+                self._append_message(project_dir, _synthetic_user(delta_note))
             self._append_message(project_dir, {"role": "user", "content": formatted})
             if not self._start_locked(
                 project,
@@ -1108,10 +1128,12 @@ class AgentRunner:
                     partial_msg["synthetic"] = True
                 state.messages.append(partial_msg)
                 ConversationStore.append(state.project_dir, partial_msg)
-                cad_pending = self._should_nudge_incomplete_turn(state)
-                if truncated_tools:
+                if state.export_3mf:
+                    nudge_text = NUDGE_TRUNCATED_REASONING_3MF
+                elif truncated_tools:
                     nudge_text = format_truncated_tool_call_nudge(truncated_tools)
                 else:
+                    cad_pending = self._should_nudge_incomplete_turn(state)
                     nudge_text = (
                         NUDGE_TRUNCATED_REASONING_PENDING_CAD
                         if cad_pending
@@ -1242,11 +1264,17 @@ class AgentRunner:
                         assistant_message,
                     )
                     state.messages.append(assistant_message)
-                    cad_pending = self._should_nudge_incomplete_turn(state)
+                    if state.export_3mf:
+                        nudge_text = NUDGE_REASONING_ONLY_3MF
+                    else:
+                        cad_pending = self._should_nudge_incomplete_turn(state)
+                        nudge_text = (
+                            NUDGE_REASONING_ONLY_PENDING_CAD
+                            if cad_pending
+                            else NUDGE_REASONING_ONLY_READY
+                        )
                     continuation_nudge = _synthetic_user(
-                        NUDGE_REASONING_ONLY_PENDING_CAD
-                        if cad_pending
-                        else NUDGE_REASONING_ONLY_READY,
+                        nudge_text,
                         continuation=True,
                     )
                     state.messages.append(continuation_nudge)
@@ -1653,10 +1681,7 @@ class AgentRunner:
             if state.export_3mf_retries < 1:
                 state.export_3mf_retries += 1
                 state.last_turn_was_continuation = True
-                reminder = _synthetic_user(
-                    "The response did not contain a valid JSON print profile block. "
-                    "Please reply with ONLY the complete JSON print profile block enclosed in ```json ... ``` as requested."
-                )
+                reminder = _synthetic_user(NUDGE_3MF_MISSING_JSON)
                 state.messages.append(reminder)
                 self._append_message(state.project_dir, reminder)
                 return _TurnOutcome.CONTINUE
@@ -1686,10 +1711,7 @@ class AgentRunner:
             if state.export_3mf_retries < 1:
                 state.export_3mf_retries += 1
                 state.last_turn_was_continuation = True
-                reminder = _synthetic_user(
-                    f"3MF slicer validation failed: {val_err}\n"
-                    "Please fix the offending parameters and output the complete corrected JSON object enclosed in ```json ... ```."
-                )
+                reminder = _synthetic_user(format_3mf_validation_failed_nudge(val_err))
                 state.messages.append(reminder)
                 self._append_message(state.project_dir, reminder)
                 return _TurnOutcome.CONTINUE
@@ -2358,6 +2380,8 @@ class AgentRunner:
                 pass
             finally:
                 activity_logger.close()
+        if state is not None and not state.export_3mf:
+            self._sync_last_model_sha(state.project_dir)
         # Run-scoped inputs are owned by the runner from the moment
         # ``start()`` moves them in; HTTP handlers must never
         # speculatively unlink these files. ``ignore_errors`` because
@@ -2366,6 +2390,188 @@ class AgentRunner:
         self._discard_run_directory(project, run_id)
 
     # ------------------------------------------------------------------ context
+
+    @staticmethod
+    def _prefs_dict(
+        user_printer: str = "",
+        user_nozzle: str = "",
+        user_filament: str = "",
+        user_additional_info: str = "",
+    ) -> dict[str, str]:
+        return {
+            "printer": str(user_printer or "").strip(),
+            "nozzle": str(user_nozzle or "").strip(),
+            "filament": str(user_filament or "").strip(),
+            "additional_info": str(user_additional_info or "").strip(),
+        }
+
+    @staticmethod
+    def _sync_last_model_sha(project_dir: Path) -> None:
+        """Record the post-run model.scad hash without altering frozen initial state."""
+        state_file = project_dir / ".agent_initial_state.json"
+        if not state_file.is_file():
+            return
+        try:
+            data = json.loads(state_file.read_text("utf-8"))
+            if not isinstance(data, dict) or "existed" not in data:
+                return
+            current_sha = compute_model_sha256(project_dir) or ""
+            if data.get("last_model_sha256") != current_sha:
+                data["last_model_sha256"] = current_sha
+                atomic_write_json(state_file, data)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+    @staticmethod
+    def history_has_model_mutation(messages: list[dict[str, Any]] | None) -> bool:
+        """Return True when ``messages`` contains any assistant write_file/edit_file call."""
+        for msg in messages or ():
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            for tc in msg.get("tool_calls") or ():
+                if not isinstance(tc, dict):
+                    continue
+                if (tc.get("function") or {}).get("name") in {"write_file", "edit_file"}:
+                    return True
+        return False
+
+    @staticmethod
+    def invalidate_last_model_sha(project_dir: Path) -> None:
+        """Mark ``last_model_sha256`` stale after rewinding past model-mutating turns."""
+        state_file = project_dir / ".agent_initial_state.json"
+        if not state_file.is_file():
+            return
+        try:
+            data = json.loads(state_file.read_text("utf-8"))
+            if not isinstance(data, dict) or "existed" not in data:
+                return
+            if data.get("last_model_sha256") != _STALE_MODEL_SHA:
+                data["last_model_sha256"] = _STALE_MODEL_SHA
+                atomic_write_json(state_file, data)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+    @staticmethod
+    def _last_pref_delta_in_history(history: list[dict[str, Any]] | None) -> str | None:
+        """Return the latest synthetic preference-update notice still present in ``history``."""
+        for msg in reversed(history or ()):
+            if not isinstance(msg, dict) or msg.get("role") != "user" or not msg.get("synthetic"):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                idx = content.rfind(_PREFS_UPDATED_PREFIX)
+                if idx != -1:
+                    return content[idx:]
+        return None
+
+    @classmethod
+    def _consume_turn_deltas(
+        cls,
+        project_dir: Path,
+        current_prefs: dict[str, str],
+        *,
+        skip_model_check: bool = False,
+        is_retry: bool = False,
+        history: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Detect external model edits or mid-conversation preference changes."""
+        state_file = project_dir / ".agent_initial_state.json"
+        if not state_file.is_file():
+            return ""
+        try:
+            data = json.loads(state_file.read_text("utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return ""
+        if not isinstance(data, dict) or "existed" not in data:
+            return ""
+
+        notes: list[str] = []
+        dirty = False
+
+        if not skip_model_check and "last_model_sha256" in data:
+            current_sha = compute_model_sha256(project_dir) or ""
+            prev_sha = str(data.get("last_model_sha256") or "")
+            if prev_sha == _STALE_MODEL_SHA:
+                had_known_model = bool(data.get("existed")) or cls.history_has_model_mutation(
+                    history
+                )
+                model_changed = bool(current_sha) or had_known_model
+                data["last_model_sha256"] = current_sha
+                dirty = True
+            else:
+                model_changed = current_sha != prev_sha
+                if (
+                    not model_changed
+                    and is_retry
+                    and not any(
+                        isinstance(m, dict) and m.get("role") == "assistant"
+                        for m in (history or ())
+                    )
+                    and "initial_model_sha256" in data
+                ):
+                    model_changed = current_sha != str(data.get("initial_model_sha256") or "")
+            if model_changed:
+                notes.append(
+                    format_external_model_edit_nudge(
+                        existed=bool(current_sha),
+                        filename=MODEL_FILENAME,
+                    )
+                )
+                data["last_model_sha256"] = current_sha
+                dirty = True
+
+        last_prefs = data.get("last_preferences")
+        raw_init_prefs = data.get("initial_preferences")
+        if isinstance(last_prefs, dict) or (is_retry and isinstance(raw_init_prefs, dict)):
+            normalized_last = (
+                cls._prefs_dict(
+                    last_prefs.get("printer", ""),
+                    last_prefs.get("nozzle", ""),
+                    last_prefs.get("filament", ""),
+                    last_prefs.get("additional_info", ""),
+                )
+                if isinstance(last_prefs, dict)
+                else None
+            )
+            expected_pref_nudge = format_preferences_updated_nudge(
+                user_printer=current_prefs["printer"],
+                user_nozzle=current_prefs["nozzle"],
+                user_filament=current_prefs["filament"],
+                user_additional_info=current_prefs["additional_info"],
+            )
+            if is_retry:
+                last_hist_pref = cls._last_pref_delta_in_history(history)
+                if last_hist_pref is not None:
+                    prefs_changed = last_hist_pref != expected_pref_nudge
+                elif isinstance(raw_init_prefs, dict):
+                    normalized_init = cls._prefs_dict(
+                        raw_init_prefs.get("printer", ""),
+                        raw_init_prefs.get("nozzle", ""),
+                        raw_init_prefs.get("filament", ""),
+                        raw_init_prefs.get("additional_info", ""),
+                    )
+                    prefs_changed = current_prefs != normalized_init
+                else:
+                    prefs_changed = (
+                        normalized_last is not None and current_prefs != normalized_last
+                    )
+            else:
+                prefs_changed = (
+                    normalized_last is not None and current_prefs != normalized_last
+                )
+
+            if prefs_changed:
+                notes.append(expected_pref_nudge)
+            if prefs_changed or (is_retry and current_prefs != normalized_last):
+                data["last_preferences"] = current_prefs
+                dirty = True
+
+        if dirty:
+            try:
+                atomic_write_json(state_file, data)
+            except OSError:
+                pass
+        return "\n\n".join(notes)
 
     def _context(
         self,
@@ -2378,6 +2584,14 @@ class AgentRunner:
     ) -> list[dict]:
         eff_settings = settings or self.settings
         history = self._load_history(project_dir)
+        had_prior_history = bool(history)
+        current_prefs = self._prefs_dict(
+            eff_settings.user_printer,
+            eff_settings.user_nozzle,
+            eff_settings.user_filament,
+            eff_settings.user_additional_info,
+        )
+        skip_model_check = message.startswith(THREE_MF_COMMAND_MARKER)
         if not is_retry:
             user_message: dict[str, object] = {"role": "user", "content": message}
             if image_paths:
@@ -2387,8 +2601,40 @@ class AgentRunner:
                     + [as_chat_image(path) for path in image_paths],
                 }
             if not history or history[-1] != user_message:
+                if had_prior_history:
+                    delta_note = self._consume_turn_deltas(
+                        project_dir,
+                        current_prefs,
+                        skip_model_check=skip_model_check,
+                    )
+                    if delta_note:
+                        delta_msg = _synthetic_user(delta_note)
+                        history.append(delta_msg)
+                        self._append_message(project_dir, delta_msg)
                 history.append(user_message)
                 self._append_message(project_dir, user_message)
+            elif len(history) > 1:
+                delta_note = self._consume_turn_deltas(
+                    project_dir,
+                    current_prefs,
+                    skip_model_check=skip_model_check,
+                )
+                if delta_note:
+                    delta_msg = _synthetic_user(delta_note)
+                    history.append(delta_msg)
+                    self._append_message(project_dir, delta_msg)
+        elif had_prior_history:
+            delta_note = self._consume_turn_deltas(
+                project_dir,
+                current_prefs,
+                skip_model_check=skip_model_check,
+                is_retry=True,
+                history=history,
+            )
+            if delta_note:
+                delta_msg = _synthetic_user(delta_note)
+                history.append(delta_msg)
+                self._append_message(project_dir, delta_msg)
         return [
             {
                 "role": "system",
@@ -2432,25 +2678,30 @@ class AgentRunner:
         """Provide initial workspace state after the cacheable system prefix.
 
         The state reflects whether model.scad existed at the start of the conversation,
-        frozen across turns so provider prompt caching remains valid.
+        frozen across turns (along with initial preferences and learned lessons) so
+        provider prompt caching remains valid.
         See :data:`agent.prompt._OPERATIONAL_RULES` for the instruction the
         model receives.
         """
-        existed, code, learned_lessons = cls._initial_conversation_state(
+        current_prefs = cls._prefs_dict(
+            user_printer, user_nozzle, user_filament, user_additional_info
+        )
+        existed, code, learned_lessons, frozen_prefs = cls._initial_conversation_state_with_prefs(
             project_dir,
             history,
             is_retry=is_retry,
             persist=persist,
             senses_workspace_root=senses_workspace_root,
+            current_prefs=current_prefs,
         )
         content = format_project_state(
             existed,
             MODEL_FILENAME,
             code,
-            user_printer=user_printer,
-            user_nozzle=user_nozzle,
-            user_filament=user_filament,
-            user_additional_info=user_additional_info,
+            user_printer=frozen_prefs["printer"],
+            user_nozzle=frozen_prefs["nozzle"],
+            user_filament=frozen_prefs["filament"],
+            user_additional_info=frozen_prefs["additional_info"],
             learned_lessons=learned_lessons if senses_workspace_root is not None else "",
         )
         # Gemini normalizes all system messages into an immutable instruction.
@@ -2495,13 +2746,42 @@ class AgentRunner:
         persist: bool = True,
         senses_workspace_root: Path | None = None,
     ) -> tuple[bool, str, str]:
-        """Determine frozen initial model state + learned lessons for this conversation.
+        """Determine frozen initial model state + learned lessons for this conversation."""
+        existed, content, learned_lessons, _ = cls._initial_conversation_state_with_prefs(
+            project_dir,
+            history,
+            is_retry=is_retry,
+            persist=persist,
+            senses_workspace_root=senses_workspace_root,
+            current_prefs=None,
+        )
+        return existed, content, learned_lessons
+
+    @classmethod
+    def _initial_conversation_state_with_prefs(
+        cls,
+        project_dir: Path,
+        history: list[dict] | None = None,
+        *,
+        is_retry: bool = False,
+        persist: bool = True,
+        senses_workspace_root: Path | None = None,
+        current_prefs: dict[str, str] | None = None,
+    ) -> tuple[bool, str, str, dict[str, str]]:
+        """Determine frozen initial model state, learned lessons, and preferences for this conversation.
 
         To preserve byte-identical prompt prefixes across all turns (enabling
-        provider-side prompt caching), both the initial model snapshot and
-        ``<learned_lessons>`` remain frozen for the duration of the
-        conversation and only refresh on a fresh conversation or after ``/reset``.
+        provider-side prompt caching), the initial model snapshot,
+        ``<learned_lessons>``, and initial ``<user_preferences>`` remain frozen for
+        the duration of the conversation and only refresh on a fresh conversation or
+        after ``/reset``. Subsequent external model edits or preference updates are
+        delivered as append-only synthetic delta notes on new user turns.
         """
+        eff_prefs = (
+            dict(current_prefs)
+            if isinstance(current_prefs, dict)
+            else cls._prefs_dict()
+        )
         state_file = project_dir / ".agent_initial_state.json"
         if state_file.is_file():
             try:
@@ -2510,6 +2790,17 @@ class AgentRunner:
                     existed = bool(data["existed"])
                     content = str(data.get("content", ""))
                     learned_lessons = str(data.get("learned_lessons", ""))
+                    raw_init_prefs = data.get("initial_preferences")
+                    frozen_prefs = (
+                        cls._prefs_dict(
+                            raw_init_prefs.get("printer", ""),
+                            raw_init_prefs.get("nozzle", ""),
+                            raw_init_prefs.get("filament", ""),
+                            raw_init_prefs.get("additional_info", ""),
+                        )
+                        if isinstance(raw_init_prefs, dict)
+                        else eff_prefs
+                    )
                     should_refresh = (
                         not history
                         if not persist
@@ -2528,14 +2819,22 @@ class AgentRunner:
                             if senses_workspace_root is not None
                             else ""
                         )
+                        current_sha = compute_model_sha256(project_dir) or ""
+                        new_prefs = eff_prefs if current_prefs is not None else frozen_prefs
                         if (
                             real_exists != existed
                             or current_content != content
                             or current_lessons != learned_lessons
+                            or new_prefs != frozen_prefs
+                            or data.get("initial_model_sha256") != current_sha
+                            or data.get("last_model_sha256") != current_sha
+                            or data.get("last_preferences") != new_prefs
+                            or not isinstance(raw_init_prefs, dict)
                         ):
                             existed = real_exists
                             content = current_content
                             learned_lessons = current_lessons
+                            frozen_prefs = new_prefs
                             if persist:
                                 try:
                                     atomic_write_json(
@@ -2544,11 +2843,38 @@ class AgentRunner:
                                             "existed": existed,
                                             "content": content,
                                             "learned_lessons": learned_lessons,
+                                            "initial_preferences": frozen_prefs,
+                                            "initial_model_sha256": current_sha,
+                                            "last_model_sha256": current_sha,
+                                            "last_preferences": frozen_prefs,
                                         },
                                     )
                                 except OSError:
                                     pass
-                    return existed, content, learned_lessons
+                    elif persist:
+                        migrated = False
+                        if not isinstance(raw_init_prefs, dict) and current_prefs is not None:
+                            data["initial_preferences"] = frozen_prefs
+                            migrated = True
+                        if not isinstance(data.get("last_preferences"), dict) and current_prefs is not None:
+                            data["last_preferences"] = frozen_prefs
+                            migrated = True
+                        if "last_model_sha256" not in data:
+                            data["last_model_sha256"] = compute_model_sha256(project_dir) or ""
+                            migrated = True
+                        if "initial_model_sha256" not in data:
+                            data["initial_model_sha256"] = (
+                                hashlib.sha256(content.encode("utf-8")).hexdigest()
+                                if (existed and content)
+                                else ("" if not existed else str(data.get("last_model_sha256") or ""))
+                            )
+                            migrated = True
+                        if migrated:
+                            try:
+                                atomic_write_json(state_file, data)
+                            except OSError:
+                                pass
+                    return existed, content, learned_lessons, frozen_prefs
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 pass
 
@@ -2591,6 +2917,11 @@ class AgentRunner:
             if senses_workspace_root is not None
             else ""
         )
+        current_sha = compute_model_sha256(project_dir) or ""
+
+        initial_sha = current_sha if not has_mutation else (
+            hashlib.sha256(content.encode("utf-8")).hexdigest() if (existed and content) else ""
+        )
 
         if persist:
             try:
@@ -2600,11 +2931,15 @@ class AgentRunner:
                         "existed": existed,
                         "content": content,
                         "learned_lessons": learned_lessons,
+                        "initial_preferences": eff_prefs,
+                        "initial_model_sha256": initial_sha,
+                        "last_model_sha256": current_sha,
+                        "last_preferences": eff_prefs,
                     },
                 )
             except OSError:
                 pass
-        return existed, content, learned_lessons
+        return existed, content, learned_lessons, eff_prefs
 
     @staticmethod
     def _last_message_has_tool_image(messages: list[dict]) -> bool:
@@ -2635,8 +2970,8 @@ class AgentRunner:
         # directory every call, so two occurrences of the same logical error
         # carry different absolute paths. Without this rule the signature
         # drifts on every retry and
-        # :meth:`AgentRunner._build_failure_exhausted`'s
-        # ``signatures[signature] >= 3`` loop-breaker never fires. Match
+        # :meth:`AgentRunner._build_failure_exhausted`'s per-signature
+        # loop-breaker never fires. Match
         # either the immediate subfolder (``/tmp/tmp_xyz123/model.scad``) or
         # the staging namespace (``/tmp/tmp_*/.staging/...``).
         normalized = re.sub(r"/tmp/[^/\s]+/", "/tmp/<scratch>/", normalized)
@@ -2676,7 +3011,7 @@ class AgentRunner:
           where the agent keeps producing the same logical error.
 
         Extracted from :meth:`_run` so tests can target the predicate
-        directly instead of re-implementing ``signatures[signature] >= 3``
+        directly instead of re-implementing the per-signature threshold
         in user space (which silently drifts if the constants change).
         """
         return (
@@ -2738,12 +3073,36 @@ class AgentRunner:
         preserve_r = bool(state and getattr(state.client, "preserve_reasoning", False))
         persisted_out = c_val if preserve_r else max(0, c_val - r_val)
         eff_settings = state.settings if state and state.settings else self.settings
+        client_provider = getattr(state.client, "last_provider", None) if state else None
+        client_model_key = getattr(state.client, "last_model_key", None) if state else None
+        provider = canonical_provider(client_provider or eff_settings.llm_provider)
+        active_model_key = client_model_key or eff_settings.active_model_key
         context_used = (p_val + persisted_out) if p_val > 0 else None
-        context_limit = resolve_context_limit(eff_settings, allow_network=False)
+        context_limit = resolve_context_limit(
+            eff_settings, active_model_key, allow_network=False
+        )
+        project_spending: dict[str, Any] | None = None
+        try:
+            project_spending = SpendingStore.record_usage(
+                eff_settings.workspace_root,
+                project=project,
+                provider=provider,
+                model_key=active_model_key,
+                prompt_tokens=p_val,
+                completion_tokens=c_val,
+                cached_tokens=cached_tokens,
+                reasoning_tokens=r_val,
+                cost=cost_val,
+                run_id=state.run_id if state else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("Failed to persist spending record for project '%s': %s", project, exc)
         usage_payload: dict[str, Any] = {
             "project": project,
+            "provider": provider,
             "prompt_tokens": p_val,
             "completion_tokens": c_val,
+            "reasoning_tokens": r_val,
             "cached_tokens": cached_tokens,
             "cache_write_tokens": summary["cache_write_tokens"],
             "cache_hit_rate": summary["cache_hit_rate"],
@@ -2754,8 +3113,10 @@ class AgentRunner:
             "total_cached_tokens": state.total_cached_tokens if state else cached_tokens,
             "context_used_tokens": context_used,
             "context_limit_tokens": context_limit,
-            "model_key": eff_settings.active_model_key,
+            "model_key": active_model_key,
         }
+        if project_spending is not None:
+            usage_payload["project_spending"] = project_spending
         if state and state.run_id:
             usage_payload["run_id"] = state.run_id
         self.publish("agent_usage", usage_payload)

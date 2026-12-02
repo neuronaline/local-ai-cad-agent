@@ -279,23 +279,87 @@ def parse_nozzle_spec(nozzle_str: str | None) -> dict[str, Any]:
     }
 
 
+_PRINTER_DIM_RE = re.compile(
+    r"(?<![A-Za-z0-9])(\d{3})\s*[x×]\s*(\d{3})(?:\s*[x×]\s*(\d{3}))?(?=\s*mm\b|(?![A-Za-z0-9]))",
+    re.I,
+)
+
+_KNOWN_PRINTER_VOLUMES: tuple[tuple[re.Pattern[str], tuple[float, float, float]], ...] = (
+    (re.compile(r"\ba1[\s-]*mini\b", re.I), (180.0, 180.0, 180.0)),
+    (re.compile(r"\b(?:bambu(?:[\s-]+lab)?[\s-]+)?(?:a1|p1p|p1s|x1c|x1e|x1[\s-]*carbon)\b", re.I), (256.0, 256.0, 256.0)),
+    (re.compile(r"\bh2d\b", re.I), (325.0, 320.0, 325.0)),
+    (re.compile(r"\bprusa[\s-]*mini\b", re.I), (180.0, 180.0, 180.0)),
+    (re.compile(r"\bprusa[\s-]*xl\b", re.I), (360.0, 360.0, 360.0)),
+    (re.compile(r"\bcore[\s-]*one\b", re.I), (250.0, 220.0, 270.0)),
+    (re.compile(r"\b(?:prusa[\s-]+)?mk[34](?:s\+?)?(?![A-Za-z0-9])", re.I), (250.0, 210.0, 220.0)),
+    (re.compile(r"\bk2[\s-]*plus\b", re.I), (350.0, 350.0, 350.0)),
+    (re.compile(r"\bk1[\s-]*max\b", re.I), (300.0, 300.0, 300.0)),
+    (re.compile(r"\b(?:creality[\s-]+)?k1[cs]?\b", re.I), (220.0, 220.0, 250.0)),
+    (re.compile(r"\bender[\s-]*3[\s-]*max\b", re.I), (300.0, 300.0, 340.0)),
+    (re.compile(r"\bender[\s-]*3\b.*\bplus\b", re.I), (300.0, 300.0, 330.0)),
+    (re.compile(r"\bender[\s-]*3\b", re.I), (220.0, 220.0, 250.0)),
+    (re.compile(r"\bcr[\s-]*10\b", re.I), (300.0, 300.0, 400.0)),
+    (re.compile(r"\bneptune[\s-]*[34][\s-]*max\b", re.I), (420.0, 420.0, 480.0)),
+    (re.compile(r"\bneptune[\s-]*[34][\s-]*plus\b", re.I), (320.0, 320.0, 385.0)),
+    (re.compile(r"\bneptune[\s-]*[34]\b", re.I), (225.0, 225.0, 265.0)),
+    (re.compile(r"\bcentauri[\s-]*carbon\b", re.I), (256.0, 256.0, 256.0)),
+    (re.compile(r"\bkobra[\s-]*[23][\s-]*max\b", re.I), (420.0, 420.0, 500.0)),
+    (re.compile(r"\bkobra[\s-]*2[\s-]*plus\b", re.I), (320.0, 320.0, 400.0)),
+    (re.compile(r"\bkobra[\s-]*(?:3|s1)\b", re.I), (250.0, 250.0, 250.0)),
+    (re.compile(r"\bkobra[\s-]*2\b", re.I), (220.0, 220.0, 250.0)),
+    (re.compile(r"\b(?:voron[\s-]*0(?:\.\d+)?|v0(?:\.\d+)?)\b", re.I), (120.0, 120.0, 120.0)),
+    (re.compile(r"\bvoron\b.*\b350\b", re.I), (350.0, 350.0, 330.0)),
+    (re.compile(r"\bvoron\b.*\b300\b", re.I), (300.0, 300.0, 280.0)),
+    (re.compile(r"\bvoron\b.*\b250\b", re.I), (250.0, 250.0, 230.0)),
+    (re.compile(r"\b(?:qidi[\s-]+)?plus[\s-]*4\b", re.I), (305.0, 305.0, 280.0)),
+    (re.compile(r"\bq1[\s-]*pro\b", re.I), (245.0, 245.0, 240.0)),
+    (re.compile(r"\b(?:adventurer[\s-]*5m|ad5m)\b", re.I), (220.0, 220.0, 220.0)),
+)
+
+
 def parse_printer_spec(printer_str: str | None) -> dict[str, Any]:
-    """Parse explicit build plate dimensions (e.g. '256x256') if present in printer string."""
+    """Parse explicit (e.g. '256x256' or '256x256x256') or known-model build volume."""
     text = (printer_str or "").strip()
-    bed_x, bed_y = 256.0, 256.0
+    bed_x, bed_y, bed_z = 256.0, 256.0, 256.0
     bed_explicit = False
-    dim_match = re.search(r"\b(\d{3})\s*[x×]\s*(\d{3})\b", text.lower())
+    dim_match = _PRINTER_DIM_RE.search(text)
     if dim_match:
         bx, by = float(dim_match.group(1)), float(dim_match.group(2))
-        if 100.0 <= bx <= 600.0 and 100.0 <= by <= 600.0:
-            bed_x, bed_y = bx, by
+        bz = float(dim_match.group(3)) if dim_match.group(3) else min(bx, by)
+        if 100.0 <= bx <= 600.0 and 100.0 <= by <= 600.0 and 100.0 <= bz <= 600.0:
+            bed_x, bed_y, bed_z = bx, by, bz
             bed_explicit = True
+    elif text:
+        for pattern, (kx, ky, kz) in _KNOWN_PRINTER_VOLUMES:
+            if pattern.search(text):
+                bed_x, bed_y, bed_z = kx, ky, kz
+                bed_explicit = True
+                break
     return {
         "name": text,
         "bed_x_mm": bed_x,
         "bed_y_mm": bed_y,
+        "bed_z_mm": bed_z,
         "bed_explicit": bed_explicit,
     }
+
+
+def format_printer_with_volume(printer: str) -> str:
+    """Append resolved build volume when known and not already written in ``printer``."""
+    clean = (printer or "").strip()
+    if not clean or _PRINTER_DIM_RE.search(clean):
+        return clean
+    spec = parse_printer_spec(clean)
+    if not spec.get("bed_explicit"):
+        return clean
+    bx = int(round(float(spec.get("bed_x_mm") or 0)))
+    by = int(round(float(spec.get("bed_y_mm") or 0)))
+    bz = int(round(float(spec.get("bed_z_mm") or 0)))
+    if bx <= 0 or by <= 0:
+        return clean
+    if bz > 0:
+        return f"{clean} ({bx}x{by}x{bz} mm)"
+    return f"{clean} ({bx}x{by} mm)"
 
 
 def sanitize_print_profile(
@@ -381,7 +445,10 @@ def sanitize_print_profile(
 
     bed_x = round(_number(raw, "bed_x_mm", 100.0, 600.0, printer_spec["bed_x_mm"]), 1)
     bed_y = round(_number(raw, "bed_y_mm", 100.0, 600.0, printer_spec["bed_y_mm"]), 1)
-    bed_z = round(_number(raw, "bed_z_mm", 100.0, 600.0, min(bed_x, bed_y)), 1)
+    bed_z = round(
+        _number(raw, "bed_z_mm", 100.0, 600.0, printer_spec.get("bed_z_mm") or min(bed_x, bed_y)),
+        1,
+    )
 
     nozzle_tag = f"{nozzle_dia:g}"
     printer_tag = re.sub(r"^Bambu Lab\s+", "BBL ", printer_model, flags=re.IGNORECASE)
@@ -859,29 +926,30 @@ def format_3mf_command_prompt(
     project_dir: Path, notes: str = "", settings: Any | None = None
 ) -> str:
     """Build the expanded user-turn prompt for /3mf with exact mesh telemetry and slicer schema."""
+    from agent.prompt import clean_preference_string
+
     metrics = _load_metrics(project_dir)
     p = metrics.get("printability") or {}
     dims = metrics.get("dimensions_mm") or {}
     vol = float(metrics.get("volume_mm3", 0.0))
-    user_notes = notes.strip() or "Standard production print."
+    user_notes = clean_preference_string(notes, max_len=500) or "Standard production print."
 
-    hw_lines = []
+    hw_parts: list[str] = []
     if settings:
-        printer = str(getattr(settings, "user_printer", "") or "").strip()
-        nozzle = str(getattr(settings, "user_nozzle", "") or "").strip()
-        filament = str(getattr(settings, "user_filament", "") or "").strip()
-        additional_info = " ".join(
-            str(getattr(settings, "user_additional_info", "") or "").split()
-        ).strip()
+        printer = clean_preference_string(getattr(settings, "user_printer", ""))
+        nozzle = clean_preference_string(getattr(settings, "user_nozzle", ""))
+        filament = clean_preference_string(getattr(settings, "user_filament", ""))
         if printer:
-            hw_lines.append(f"- Printer: {printer}")
+            hw_parts.append(f"Printer: {format_printer_with_volume(printer)}")
         if nozzle:
-            hw_lines.append(f"- Nozzle: {nozzle}")
+            hw_parts.append(f"Nozzle: {nozzle}")
         if filament:
-            hw_lines.append(f"- Filament: {filament}")
-        if additional_info:
-            hw_lines.append(f"- Notes: {additional_info}")
-    hw_block = ("### Hardware\n" + "\n".join(hw_lines) + "\n\n") if hw_lines else ""
+            hw_parts.append(f"Filament: {filament}")
+    hw_block = (
+        "### Active Hardware (see <user_preferences> for any extra notes)\n- "
+        + " | ".join(hw_parts)
+        + "\n\n"
+    ) if hw_parts else ""
 
     return (
         f"{THREE_MF_COMMAND_MARKER}\n"
@@ -898,7 +966,9 @@ def format_3mf_command_prompt(
         f"Suggested flags: needs_support={bool(p.get('needs_support'))}, needs_brim={bool(p.get('needs_brim'))}\n\n"
         f"### Notes\n{user_notes}\n\n"
         "### Instructions\n"
-        "Do not call tools or modify model.scad. Reply with a ```json ... ``` block using the schema below "
+        "Override CAD summary formatting for this export turn: do not call tools, do not modify model.scad, "
+        "and do not emit <came_to_my_senses> or <malfunction_at_work> tags. "
+        "Reply with a ```json ... ``` block using the schema below "
         "(omitted advanced speed/acceleration/preset fields automatically inherit safe hardware defaults), "
         "followed by a brief explanation of orientation and support strategy:\n"
         f"{PRINT_PROFILE_JSON_CONTRACT}"

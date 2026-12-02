@@ -66,13 +66,8 @@ const reasoningEffortSelect = document.querySelector('#reasoning-effort');
 const modelSelect = document.querySelector('#model-select');
 const scrollBottomBtn = document.querySelector('#scroll-bottom-btn');
 const scrollBottomBadge = document.querySelector('#scroll-bottom-badge');
-const balancePill = document.querySelector('#balance-pill');
-const balanceAmount = document.querySelector('#balance-amount');
-const balancePopover = document.querySelector('#balance-popover');
-const balancePopoverTitle = document.querySelector('#balance-popover-title');
-const balancePopoverBody = document.querySelector('#balance-popover-body');
-const balanceRefreshBtn = document.querySelector('#balance-refresh-btn');
-const balanceClose = document.querySelector('#balance-close');
+const projectCostPill = document.querySelector('#project-cost-pill');
+const projectCostAmount = document.querySelector('#project-cost-amount');
 const verificationPill = document.querySelector('#verification-pill');
 const verificationIcon = document.querySelector('#verification-icon');
 const verificationLabel = document.querySelector('#verification-label');
@@ -200,7 +195,6 @@ function setActiveReasoningEffort(effort, syncBackend = true, persistLocal = tru
 
 function setActiveModelKey(key, adoptModelEffort = false) {
   if (!key || !validModelKeys.has(key) || !modelSelect) return Promise.resolve();
-  const prevProvider = getActiveProvider();
   modelSelect.value = key;
   syncEffortOptionsForModel(key);
   try {
@@ -212,10 +206,6 @@ function setActiveModelKey(key, adoptModelEffort = false) {
   const payload = { model_key: key };
   if (currentProject) payload.project = currentProject;
   applyActiveModelContextLimit(key);
-  const nextProvider = getActiveProvider();
-  if (nextProvider && nextProvider !== prevProvider) {
-    checkProviderBalance();
-  }
   return api('/api/settings/models', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -1066,6 +1056,7 @@ function formatTokenCount(value) {
 function formatCost(amount) {
   if (amount == null || !Number.isFinite(Number(amount))) return '';
   const num = Number(amount);
+  if (num < 0) return '';
   if (num === 0) return '$0.00';
   if (num < 0.0001) return '<$0.0001';
   if (num < 0.01) return `$${num.toFixed(4)}`;
@@ -1882,6 +1873,9 @@ async function loadHistory(projectName) {
       }
     }
     flushAccumulatedReasoning();
+    if (data.spending) {
+      renderProjectCostBadge(data.spending);
+    }
     if (data.context) {
       applyContextSnapshot(data.context);
     } else {
@@ -2911,7 +2905,6 @@ function connectStream() {
         else if (data.status === 'stopped') markActivityRecovered('stopped');
         else if (data.status === 'failed') markActivityRecovered('error');
         finalizeAllActiveCards();
-        checkProviderBalance({ forceRefresh: true });
       }
     },
     question: data => {
@@ -3009,6 +3002,7 @@ function connectStream() {
     agent_usage: data => {
       if (data.project !== currentProject) return;
       updateUsagePill(data);
+      applyProjectSpendingEvent(data);
     },
     tool_status: data => {
       if (data.project !== currentProject) return;
@@ -3218,12 +3212,6 @@ document.addEventListener('click', async event => {
       telemetryPopover.hidden = true;
     }
   }
-
-  if (balancePopover && !balancePopover.hidden) {
-    if (!balancePopover.contains(event.target) && !balancePill?.contains(event.target)) {
-      setBalancePopoverOpen(false);
-    }
-  }
 });
 
 // Centralized Escape Key Dispatcher
@@ -3246,11 +3234,6 @@ window.addEventListener('keydown', (event) => {
       closeRevisionsDrawer();
       return;
     }
-    if (balancePopover && !balancePopover.hidden) {
-      setBalancePopoverOpen(false);
-      balancePill?.focus();
-      return;
-    }
     if (telemetryPopover && !telemetryPopover.hidden) {
       telemetryPopover.hidden = true;
       return;
@@ -3258,227 +3241,82 @@ window.addEventListener('keydown', (event) => {
   }
 });
 
-// ── Provider Balance & Spending Pill ──
-let balanceRequestSeq = 0;
+// ── Project Spending Badge ──
+let projectSpendingState = null;
 
-function getActiveProvider() {
-  const key = getActiveModelKey() || appConfig.activeModelKey || '';
-  if (key.includes(':')) {
-    return key.split(':', 1)[0].trim().toLowerCase();
-  }
-  return '';
-}
-
-function formatCurrency(amount, currency = 'USD') {
-  const num = Number(amount);
-  if (!Number.isFinite(num)) return '—';
-  const curr = String(currency || 'USD').toUpperCase();
-  const symbols = { USD: '$', CNY: '¥', RMB: '¥', EUR: '€', GBP: '£' };
-  const abs = Math.abs(num);
-  const decimals = abs > 0 && abs < 0.01 ? 4 : 2;
-  const formatted = num.toFixed(decimals);
-  const sym = symbols[curr];
-  if (sym) {
-    return num < 0 ? `-${sym}${Math.abs(num).toFixed(decimals)}` : `${sym}${formatted}`;
-  }
-  return `${formatted} ${curr}`;
-}
-
-function providerShortLabel(provider) {
-  const map = {
-    openrouter: 'OpenRouter',
-    mimo: 'MiMo',
-    openai: 'OpenAI',
-    gemini: 'Gemini',
-    vertex: 'Vertex',
-    ollama: 'Ollama',
-  };
-  return map[String(provider || '').toLowerCase()] || (provider || 'Provider');
-}
-
-function setBalancePopoverOpen(open) {
-  if (!balancePopover || !balancePill) return;
-  balancePopover.hidden = !open;
-  balancePill.setAttribute('aria-expanded', String(Boolean(open)));
-}
-
-function renderBalanceUI(data) {
-  if (!balancePill || !balanceAmount || !data) return;
-  const currency = String(data.currency || 'USD').toUpperCase();
-  const providerName = providerShortLabel(data.provider);
-  const hasBalance = data.balance != null && Number.isFinite(Number(data.balance));
-  const balanceVal = hasBalance ? Number(data.balance) : null;
-  const hasKeySpent = data.key_spent != null && Number.isFinite(Number(data.key_spent));
-  const hasDaily = data.usage_daily != null && Number.isFinite(Number(data.usage_daily));
-  const hasWeekly = data.usage_weekly != null && Number.isFinite(Number(data.usage_weekly));
-  const hasMonthly = data.usage_monthly != null && Number.isFinite(Number(data.usage_monthly));
-  const hasTotalSpent = data.total_spent != null && Number.isFinite(Number(data.total_spent));
-  const isError = data.status === 'error' || data.status === 'unconfigured';
-
-  balancePill.classList.remove('balance-low', 'balance-muted', 'balance-error');
-
-  if (data.is_local) {
-    balanceAmount.textContent = 'Local';
-    balancePill.classList.add('balance-muted');
-    balancePill.title = 'Ollama (Local / Free) — Click for details';
-  } else if (hasBalance) {
-    const balText = formatCurrency(balanceVal, currency);
-    balanceAmount.textContent = balText;
-    if (balanceVal < 1.0) balancePill.classList.add('balance-low');
-    const tipParts = [`${data.label || providerName} Balance: ${balText}`];
-    if (hasDaily) tipParts.push(`Today: ${formatCurrency(data.usage_daily, currency)}`);
-    if (hasMonthly) tipParts.push(`Month: ${formatCurrency(data.usage_monthly, currency)}`);
-    balancePill.title = `${tipParts.join(' · ')} — Click for details`;
-  } else if (hasKeySpent || hasMonthly || hasDaily) {
-    const primaryLabel = hasMonthly
-      ? `Month ${formatCurrency(data.usage_monthly, currency)}`
-      : (hasKeySpent
-        ? `Spent ${formatCurrency(data.key_spent, currency)}`
-        : `Today ${formatCurrency(data.usage_daily, currency)}`);
-    balanceAmount.textContent = primaryLabel;
-    balancePill.title = `${data.label || providerName} · ${primaryLabel} — Click for details`;
-  } else if (isError) {
-    balanceAmount.textContent = `${providerName} !`;
-    balancePill.classList.add('balance-error');
-    balancePill.title = `${data.label || providerName}: ${data.error || 'Connection error'}`;
-  } else if (data.supported) {
-    balanceAmount.textContent = providerName;
-    balancePill.classList.add('balance-muted');
-    balancePill.title = `${data.label || providerName} — Click for billing info`;
-  } else {
-    balancePill.hidden = true;
-    setBalancePopoverOpen(false);
+function renderProjectCostBadge(spending) {
+  if (!projectCostPill || !projectCostAmount) return;
+  if (!spending || typeof spending !== 'object') {
+    projectSpendingState = null;
+    projectCostPill.hidden = true;
+    projectCostAmount.textContent = '';
     return;
   }
-
-  balancePill.hidden = false;
-
-  if (balancePopoverTitle) {
-    balancePopoverTitle.textContent = data.label || providerName;
-  }
-  if (!balancePopoverBody) return;
-
-  const balanceRows = [];
-  if (hasBalance && !data.is_local) {
-    balanceRows.push(['Remaining Balance', formatCurrency(balanceVal, currency)]);
-  }
-  if (data.total_credits != null && Number.isFinite(Number(data.total_credits))) {
-    balanceRows.push(['Total Credits', formatCurrency(data.total_credits, currency)]);
-  }
-  if (data.cash_balance != null && Number.isFinite(Number(data.cash_balance))) {
-    balanceRows.push(['Cash Balance', formatCurrency(data.cash_balance, currency)]);
-  }
-  if (data.gift_balance != null && Number.isFinite(Number(data.gift_balance)) && Number(data.gift_balance) > 0) {
-    balanceRows.push(['Bonus / Gift', formatCurrency(data.gift_balance, currency)]);
-  }
-  if (data.frozen_balance != null && Number.isFinite(Number(data.frozen_balance)) && Number(data.frozen_balance) > 0) {
-    balanceRows.push(['Frozen', formatCurrency(data.frozen_balance, currency)]);
-  }
-  if (data.credit_available != null && Number.isFinite(Number(data.credit_available)) && Number(data.credit_available) > 0) {
-    balanceRows.push(['Credit Available', formatCurrency(data.credit_available, currency)]);
-  }
-  if (data.key_limit != null && Number.isFinite(Number(data.key_limit))) {
-    balanceRows.push(['Key Limit', formatCurrency(data.key_limit, currency)]);
-  }
-  if (data.limit_remaining != null && Number.isFinite(Number(data.limit_remaining))) {
-    balanceRows.push(['Key Remaining', formatCurrency(data.limit_remaining, currency)]);
-  }
-
-  const spendingRows = [];
-  if (hasDaily) spendingRows.push(['Today (UTC)', formatCurrency(data.usage_daily, currency)]);
-  if (hasWeekly) spendingRows.push(['This Week', formatCurrency(data.usage_weekly, currency)]);
-  if (hasMonthly) spendingRows.push(['This Month', formatCurrency(data.usage_monthly, currency)]);
-  if (hasKeySpent && !data.is_local) spendingRows.push(['Key Total', formatCurrency(data.key_spent, currency)]);
-  if (hasTotalSpent && !data.is_local) spendingRows.push(['Account Total', formatCurrency(data.total_spent, currency)]);
-
-  const renderSection = (title, rows) => {
-    if (!rows.length) return '';
-    const items = rows
-      .map(([label, val]) => `<dt>${escapeHTML(label)}</dt><dd>${escapeHTML(val)}</dd>`)
-      .join('');
-    return `
-      <div class="telemetry-section">
-        <h4 class="telemetry-subtitle">${escapeHTML(title)}</h4>
-        <dl class="telemetry-grid">${items}</dl>
-      </div>
-    `;
+  projectSpendingState = {
+    cost: Number(spending.cost) || 0,
+    has_cost: Boolean(spending.has_cost),
+    prompt_tokens: Number(spending.prompt_tokens) || 0,
+    completion_tokens: Number(spending.completion_tokens) || 0,
+    cached_tokens: Number(spending.cached_tokens) || 0,
+    calls: Number(spending.calls) || 0,
+    unpriced_calls: Number(spending.unpriced_calls) || 0,
   };
-
-  let html = '';
-  html += renderSection('Balance', balanceRows);
-  html += renderSection('Spending', spendingRows);
-
-  if (!balanceRows.length && !spendingRows.length) {
-    const statusLabel = data.is_local
-      ? 'Local / Free'
-      : (data.status === 'active' ? 'Connected' : (data.status === 'unconfigured' ? 'Not Configured' : 'Error'));
-    html += renderSection('Status', [
-      ['Provider', providerName],
-      ['Status', statusLabel],
-    ]);
+  const costVal = projectSpendingState.cost;
+  if (!projectSpendingState.has_cost || !(costVal > 0)) {
+    projectCostPill.hidden = true;
+    projectCostAmount.textContent = '';
+    return;
   }
-
-  if (data.error) {
-    html += `<p class="balance-error-text">${escapeHTML(data.error)}</p>`;
+  const costText = formatCost(costVal);
+  projectCostAmount.textContent = costText;
+  const tipParts = [`Project total: ${costText}`];
+  if (projectSpendingState.prompt_tokens > 0 || projectSpendingState.completion_tokens > 0) {
+    tipParts.push(
+      `↑${formatTokenCount(projectSpendingState.prompt_tokens)} ↓${formatTokenCount(projectSpendingState.completion_tokens)} tokens`
+    );
   }
-  const noteText = data.note || data.reason;
-  if (noteText) {
-    html += `<p class="balance-note">${escapeHTML(noteText)}</p>`;
+  if (projectSpendingState.calls > 0) {
+    const callLabel = `${projectSpendingState.calls} LLM ${projectSpendingState.calls === 1 ? 'call' : 'calls'}`;
+    tipParts.push(
+      projectSpendingState.unpriced_calls > 0
+        ? `${callLabel} (${projectSpendingState.unpriced_calls} without cost)`
+        : callLabel
+    );
   }
-
-  const updatedTime = data.updated_at
-    ? new Date(data.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-    : '';
-  html += `
-    <div class="balance-updated">
-      <span>${escapeHTML(currency)}</span>
-      <span>${updatedTime ? `Updated ${escapeHTML(updatedTime)}` : ''}</span>
-    </div>
-  `;
-
-  balancePopoverBody.innerHTML = html;
+  projectCostPill.title = `${tipParts.join(' · ')} — Click to open Spending Tracker`;
+  projectCostPill.hidden = false;
 }
 
-async function checkProviderBalance({ forceRefresh = false } = {}) {
-  if (!balancePill || !balanceAmount) return;
-  if (!forceRefresh && document.hidden) return;
-  const provider = getActiveProvider();
-  const reqId = ++balanceRequestSeq;
-  if (balanceRefreshBtn) balanceRefreshBtn.classList.add('spinning');
-  try {
-    const params = new URLSearchParams();
-    if (provider) params.set('provider', provider);
-    if (forceRefresh) params.set('refresh', '1');
-    const qs = params.toString();
-    const data = await api(`/api/provider/balance${qs ? `?${qs}` : ''}`);
-    if (reqId !== balanceRequestSeq) return;
-    renderBalanceUI(data);
-  } catch {
-    // Keep the last rendered balance on transient failures.
-  } finally {
-    if (reqId === balanceRequestSeq && balanceRefreshBtn) {
-      balanceRefreshBtn.classList.remove('spinning');
-    }
+function applyProjectSpendingEvent(data = {}) {
+  if (data.project_spending && typeof data.project_spending === 'object') {
+    renderProjectCostBadge(data.project_spending);
+    return;
   }
+  const cost = data.cost != null && Number.isFinite(Number(data.cost)) ? Number(data.cost) : null;
+  const prompt = Number(data.prompt_tokens) || 0;
+  const completion = Number(data.completion_tokens) || 0;
+  const cached = Number(data.cached_tokens) || 0;
+  if (cost === null && prompt <= 0 && completion <= 0) return;
+  const base = projectSpendingState || {
+    cost: 0,
+    has_cost: false,
+    prompt_tokens: 0,
+    completion_tokens: 0,
+    cached_tokens: 0,
+    calls: 0,
+    unpriced_calls: 0,
+  };
+  renderProjectCostBadge({
+    ...base,
+    cost: cost !== null ? base.cost + Math.max(0, cost) : base.cost,
+    has_cost: base.has_cost || cost !== null,
+    prompt_tokens: base.prompt_tokens + Math.max(0, prompt),
+    completion_tokens: base.completion_tokens + Math.max(0, completion),
+    cached_tokens: base.cached_tokens + Math.max(0, cached),
+    calls: base.calls + 1,
+    unpriced_calls: base.unpriced_calls + (cost === null ? 1 : 0),
+  });
 }
-
-balancePill?.addEventListener('click', (e) => {
-  e.stopPropagation();
-  const opening = Boolean(balancePopover?.hidden);
-  if (opening && telemetryPopover && !telemetryPopover.hidden) {
-    telemetryPopover.hidden = true;
-  }
-  setBalancePopoverOpen(opening);
-});
-
-balanceClose?.addEventListener('click', () => {
-  setBalancePopoverOpen(false);
-});
-
-balanceRefreshBtn?.addEventListener('click', (e) => {
-  e.stopPropagation();
-  checkProviderBalance({ forceRefresh: true });
-});
 
 // ── CAD Verification & Telemetry ──
 function updateVerificationUI(verification, metrics) {
@@ -3692,7 +3530,6 @@ function updateVerificationUI(verification, metrics) {
 
 verificationPill?.addEventListener('click', (e) => {
   e.stopPropagation();
-  if (balancePopover && !balancePopover.hidden) setBalancePopoverOpen(false);
   if (telemetryPopover) telemetryPopover.hidden = !telemetryPopover.hidden;
 });
 
@@ -3707,7 +3544,7 @@ const HW_STORAGE_KEY = 'cad_hw_prefs';
 let currentHardware = {
   printer: appConfig.userPreferences?.printer || '',
   nozzle: appConfig.userPreferences?.nozzle || '',
-  filament: appConfig.userPreferences?.filament || 'PLA',
+  filament: appConfig.userPreferences?.filament ?? 'PLA',
   additional_info: appConfig.userPreferences?.additional_info || '',
 };
 
@@ -3804,11 +3641,7 @@ hardwareForm?.addEventListener('submit', async (e) => {
   updateHardwarePickerLabel();
   restoreSavedHardware();
   checkPreflight();
-  checkProviderBalance();
-  setInterval(checkProviderBalance, 60000);
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) checkProviderBalance();
-  });
+  renderProjectCostBadge(appConfig.projectSpending);
 
   initEditor({
     getProject: () => currentProject,

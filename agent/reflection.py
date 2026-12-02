@@ -989,7 +989,16 @@ def _resolve_compaction_settings(
 
 
 def _load_playbook_reference(bosl2_enabled: bool) -> str:
-    parts: list[str] = []
+    from agent.prompt import _render_base_prompt
+
+    parts: list[str] = [
+        "### core_system_rules\n"
+        + _render_base_prompt(
+            bosl2_enabled=bosl2_enabled,
+            came_to_my_senses=False,
+            malfunction_at_work=False,
+        )
+    ]
     for filename in ("openscad_cli_playbook.md", "bosl2_playbook.md"):
         if filename == "bosl2_playbook.md" and not bosl2_enabled:
             continue
@@ -1100,7 +1109,7 @@ def compact_senses_with_llm(
             "You maintain a compact, high-signal OpenSCAD / BOSL2 lessons list for CAD coding models.\n"
             "Rules:\n"
             "1. Deduplicate and merge overlapping lessons into single crisp rules.\n"
-            "2. Drop any lesson that is already explicitly stated in the built-in playbooks below.\n"
+            "2. Drop any lesson that is already explicitly stated in the built-in rules or playbooks below.\n"
             "3. Remove any project-specific part names, custom dimensions, or one-off user requests; keep only generalizable OpenSCAD/BOSL2 rules.\n"
             "4. Rewrite every remaining lesson as a concise English one-liner (<= 220 characters).\n"
             f"5. Aim for a tight set (ideally <= {SENSES_WARN_THRESHOLD} rules when possible) without losing distinct technical pitfalls.\n"

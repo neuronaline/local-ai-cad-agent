@@ -37,7 +37,9 @@ def failure(
     senses_enabled: bool = False,
 ) -> str:
     message = str(error) or type(error).__name__
-    code, phase, retryable, hint = _classify(tool, error, message)
+    code, phase, retryable, hint = _classify(
+        tool, error, message, bosl2_enabled=bosl2_enabled
+    )
     if tool == "cad_build":
         extra_hints: list[str] = []
         if bosl2_enabled:
@@ -373,7 +375,13 @@ def _view_hash(manifest: dict, view_id: str) -> str | None:
     return None
 
 
-def _classify(tool: str, error: Exception, message: str) -> tuple[str, str, bool, str]:
+def _classify(
+    tool: str,
+    error: Exception,
+    message: str,
+    *,
+    bosl2_enabled: bool = True,
+) -> tuple[str, str, bool, str]:
     lower = message.lower()
     if isinstance(error, json.JSONDecodeError):
         return (
@@ -429,7 +437,11 @@ def _classify(tool: str, error: Exception, message: str) -> tuple[str, str, bool
                 "OPENSCAD_ASSERTION_FAILED",
                 "build",
                 True,
-                TOOL_HINTS["OPENSCAD_ASSERTION_FAILED"],
+                TOOL_HINTS[
+                    "OPENSCAD_ASSERTION_FAILED"
+                    if bosl2_enabled
+                    else "OPENSCAD_ASSERTION_FAILED_NO_BOSL2"
+                ],
             )
         if is_cgal_error:
             return (

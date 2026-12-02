@@ -6,13 +6,19 @@
     <title>CAD Agent — Projects</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v={{ cache_bust }}">
   </head>
-  <body>
+  <body class="dashboard-page">
     <main class="projects-page">
       <header class="projects-header">
-        <div class="brand">
-          <span class="brand-logo">◈</span>
-          <h1>CAD Agent</h1>
-          <span class="projects-badge" id="projects-count"></span>
+        <div class="header-left">
+          <div class="brand">
+            <span class="brand-logo">◈</span>
+            <h1>CAD Agent</h1>
+            <span class="projects-badge" id="projects-count"></span>
+          </div>
+          <nav class="top-nav" aria-label="Main navigation">
+            <a href="/" class="top-nav-tab active" aria-current="page">Projects</a>
+            <a href="/spending" class="top-nav-tab">Spending</a>
+          </nav>
         </div>
         <div class="projects-header-actions">
           <div class="search-input-wrap">

@@ -15,7 +15,7 @@ EPS = 0.01;   // Boolean cutter/union overlap clearance
 | Trigonometry | `sin(deg)`, `cos(deg)`, `atan2(y, x)` (**degrees**) | Multiplying by `PI / 180` |
 | Branching | `if (...) {} else if (...) {}` | `elif` |
 | Scope | Variables are immutable per scope — use `cond ? a : b` or `let()` | Reassigning outer vars inside `if {}`/`for {}` |
-| Modifiers | Remove `!` (root) and `*` (disable) from final geometry | Leaves partial/empty STL export |
+| Modifiers | Remove `!` (root), `*` (disable), and `%` (background) from final geometry | Leaves partial/empty STL export |
 
 ## 2. Primitives & Centering
 
@@ -26,13 +26,13 @@ EPS = 0.01;   // Boolean cutter/union overlap clearance
 | `sphere(r\|d)` | Always centered at `(0, 0, 0)` | Always centered at `(0, 0, 0)` |
 | `square([x, y])` (2D) | Centered on X, Y | `(0, 0)` to `(x, y)` |
 | `circle(r\|d)` (2D) | Always centered at `(0, 0)` | Always centered at `(0, 0)` |
-| `polyhedron(points, faces)` | Exterior faces must wind clockwise when viewed from outside | Flipped winding creates inverted/non-manifold mesh |
 
 ## 3. Extrusions & Manifold CSG
 
 - `linear_extrude()` and `rotate_extrude()` accept **2D children only** (`square`, `circle`, `polygon`, `text`, `offset`). Apply 3D `rotate`/`translate` outside the extrusion.
 - In `rotate_extrude()`, keep all 2D profile points on one side of X (`X >= 0`); crossing `X = 0` fails compilation.
-- Avoid 3D `minkowski()` (slow/hangs on complex shapes); prefer 2D `offset()`, `hull()`, or BOSL2 `cuboid()`/`cyl()`/`offset_sweep()`.
+- In `polyhedron(points, faces)`, exterior faces must wind clockwise when viewed from outside (flipped winding produces inverted/non-manifold meshes).
+- Avoid 3D `minkowski()` (slow/hangs on complex shapes); prefer 2D `offset()` or `hull()`.
 - Transform order evaluates right-to-left: `translate([x, y, z]) rotate([ax, ay, az]) shape();`.
 - **Manifold overlap (`EPS`):**
   - Overshoot `difference()` cutters by `EPS` on both sides to prevent coplanar faces.
@@ -40,7 +40,7 @@ EPS = 0.01;   // Boolean cutter/union overlap clearance
   - Wrap multiple base solids in an explicit `union()` as the first child of `difference()`.
 - **Self-checks:** Use `assert(cond, "msg");` and `echo(key=val);` to guard critical bores, clearances, and wall thicknesses; both surface directly in `cad_build` output.
 
-## 4. Minimal Helpers
+## 4. Minimal Helpers (Pure OpenSCAD)
 
 ```scad
 // Rounded box resting on Z = 0
@@ -50,7 +50,7 @@ module rounded_box(w, l, h, r) {
             translate([x, y, 0]) cylinder(h = h, r = r);
 }
 
-// Optional self-supporting horizontal teardrop bore (apex along +Y; rotate so apex points +Z)
+// Self-supporting horizontal teardrop bore (apex along +Y; rotate([90, 0, 0]) for Y-axis or rotate([90, 0, 90]) for X-axis so apex points +Z — never -90)
 module teardrop_hole(d, h) {
     r = d / 2;
     linear_extrude(height = h, center = true, convexity = 4)

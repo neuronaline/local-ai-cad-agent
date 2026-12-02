@@ -444,12 +444,12 @@ class CadVerifier:
                     )
                 )
 
-        # 6. Active scene modifiers ('!' root isolate and '*' disable)
-        # In OpenSCAD, '!' and '*' prefix a module or primitive instantiation at statement
+        # 6. Active scene modifiers ('!' root isolate, '*' disable, and '%' background)
+        # In OpenSCAD, '!', '*', and '%' prefix a module or primitive instantiation at statement
         # boundaries (start of file or after ';', '{', or '}'). Operators in multi-line expressions
-        # ('total_height = a\n    * b;') or comparisons ('!=', '*=') are not scene modifiers.
+        # ('total_height = a\n    * b;' or 'x = a % b;') or comparisons ('!=', '*=') are not scene modifiers.
         for mod_m in re.finditer(
-            r"(?:^|(?<=[;{}]))\s*([!*])(?!=)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*[\(\{]",
+            r"(?:^|(?<=[;{}]))\s*([!*%])(?!=)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*[\(\{]",
             stmt_clean_code,
         ):
             mod_char = mod_m.group(1)
@@ -467,7 +467,7 @@ class CadVerifier:
                         impact="OpenSCAD isolates this element and omits the rest of the scene from the STL export.",
                     )
                 )
-            else:
+            elif mod_char == "*":
                 findings.append(
                     Finding(
                         category="WARNING",
@@ -475,6 +475,16 @@ class CadVerifier:
                         message=f"Disable scene modifier '*' found at line {line_num} ('*{target}').",
                         line=line_num,
                         impact="This subtree is disabled and omitted from the exported STL mesh.",
+                    )
+                )
+            else:
+                findings.append(
+                    Finding(
+                        category="WARNING",
+                        code="ACTIVE_BACKGROUND_SCENE_MODIFIER",
+                        message=f"Background scene modifier '%' found at line {line_num} ('%{target}').",
+                        line=line_num,
+                        impact="This subtree is marked as background-only and omitted from the exported STL mesh.",
                     )
                 )
 

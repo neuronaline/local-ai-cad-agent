@@ -14,8 +14,8 @@ EPS = 0.01;
 ```
 
 - **Never use `use <BOSL2/...>`:** it strips global constants (`TOP`, `BOTTOM`, `CENTER`) and breaks BOSL2.
-- **Never reassign reserved BOSL2 constants at top level:** `TOP`, `BOTTOM`, `BOT`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `FRONT`, `FWD`, `FORWARD`, `BACK`, `CENTER`, `CTR`, `CENTRE`, `INCH`, `EPSILON`, `INF`, `NAN`, `PHI`, `IDENT`, `SEGMENT`, `RAY`, `LINE`, `EDGES_ALL`, `EDGES_NONE`, `CORNERS_ALL`, `CORNERS_NONE`. Use descriptive names (`TOP_THICK`, `EPS = 0.01`).
-- **`$slop` scaling:** `threading.scad`/`screws.scad` add `4 * $slop` diametral (`2 * $slop` radial); `joiners.scad` adds `2 * $slop` total width. Typical starting values: PLA `0.10–0.12`, PETG `0.13–0.17`, ABS/ASA `0.12–0.15`, TPU `0.08–0.10`.
+- **Never reassign reserved BOSL2 constants at top level:** `TOP`, `BOTTOM`, `BOT`, `UP`, `DOWN`, `LEFT`, `RIGHT`, `FRONT`, `FWD`, `FORWARD`, `BACK`, `CENTER`, `CTR`, `CENTRE`, `INCH`, `EPSILON`, `INF`, `NAN`, `PHI`, `IDENT`, `SEGMENT`, `RAY`, `LINE`, `EDGES_ALL`, `EDGES_NONE`, `CORNERS_ALL`, `CORNERS_NONE`, `EDGE_OFFSETS`, `CORNER_OFFSETS`, `EMPTY_VNF`, `BOSL_VERSION`, `BOSL2_SHAPES2D`. Use descriptive names (`TOP_THICK`, `EPS = 0.01`).
+- **`$slop` scaling:** `threading.scad` and threaded `screw_hole(..., thread = true)` add `4 * $slop` diametral (`2 * $slop` radial); unthreaded `screw_hole()` uses ISO/ASME `tolerance` (`"close"|"normal"|"loose"`); `nut_trap_side()`/`nut_trap_inline()` and `joiners.scad` add `2 * $slop` total width; `generic_bottle_cap()` uses radial `tolerance = 0.2` (not `$slop`). Typical starting values: PLA `0.10–0.12`, PETG `0.13–0.17`, ABS/ASA `0.12–0.15`, TPU `0.08–0.10`.
 - **No 3D minkowski wrappers:** `offset3d()`, `round3d()`, `minkowski_difference()` are blocked (they freeze CGAL).
 
 ## 2. Common Modules
@@ -32,16 +32,16 @@ EPS = 0.01;
 
 ```scad
 diff()
-cuboid([W, L, H], rounding = R, except = TOP, anchor = BOTTOM) {
+cuboid([W, L, H], rounding = R, teardrop = true, except = TOP, anchor = BOTTOM) {
     align(TOP, inside = true, shiftout = EPS)
-        tag("remove") cuboid([W - 2*T, L - 2*T, H - T], rounding = max(0.5, R - T), except = TOP);
+        tag("remove") cuboid([W - 2*T, L - 2*T, H - T + EPS], rounding = max(0.5, R - T), except = TOP);
 }
 ```
 
 ## 4. Sub-Library Gotchas
 
-- **`teardrop(d, l, ang = 45)`:** Extrudes along **Y** with apex pointing **`+Z`**. For an **X-axis** bore, use `zrot(90) teardrop(...)` (never `xrot(90)`). Note: `ycyl(..., teardrop = true)` without `rounding` is just a plain cylinder.
-- **`threading.scad`:** Keep `$fn <= 36`. Minor root diameter is `d_minor ≈ d - 1.0825 * pitch` — size internal bores `<= d_minor - 2 * wall`. Pass `internal = true` for female cutouts. For `trapezoidal_threaded_rod()`, pass `thread_angle = 90` for 45° printable flanks.
-- **`bottlecaps.scad`:** Pass `orient = DOWN, anchor = TOP` on caps to rest flat-top-down on `Z = 0`; avoid `sp_cap()` at `$fn <= 64` (upstream bug detaches thread helix).
+- **`teardrop(d = D, l = L, ang = 45)`:** `d` and `l` are keyword-only (positional order is `(h, r)`). Extrudes along **Y** with apex pointing **`+Z`**. For an **X-axis** bore, use `zrot(90) teardrop(...)` (never `xrot(90)`). Note: `ycyl(..., teardrop = true)` without `rounding` is just a plain cylinder.
+- **`threading.scad`:** Keep `$fn <= 36`. Minor root diameter is `d_minor ≈ d - 1.0825 * pitch` for ISO `threaded_rod()` (or `d - 2 * thread_depth`, default `d - pitch`, for `trapezoidal_threaded_rod()`) — size internal bores `<= d_minor - 2 * wall`. Pass `internal = true` for female cutouts. For `trapezoidal_threaded_rod()`, pass `thread_angle = 90` with `thread_depth <= 0.4 * pitch` (e.g. `0.35 * pitch`) for 45° printable flanks with flat crests.
+- **`bottlecaps.scad`:** Caps (`generic_bottle_cap()`, `pco1881_cap()`) already default to `anchor = BOTTOM, orient = UP` with their flat outer top resting on `Z = 0` (do not flip with `orient = DOWN`). Avoid `sp_cap()` and `mason_cap()` at any `$fn` (upstream bug detaches thread helix).
 - **`gears.scad`:** In `rack(mod = M, ...)`, `mod =` is keyword-only and teeth already face `+Z` (do not `xrot(90)`).
-- **`hinges.scad`:** Pass `fill = true` on `knuckle_hinge()` when `arm_height = 0` so knuckles join cleanly to the wall.
+- **`hinges.scad`:** Keep default `fill = true` on `knuckle_hinge()` (do not set `fill = false` when `arm_height = 0`) so knuckles join cleanly to the wall.

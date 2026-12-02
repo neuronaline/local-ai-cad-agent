@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>CAD Agent — Spending</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v={{ cache_bust }}">
+  </head>
+  <body class="dashboard-page">
+    <main class="projects-page spending-page">
+      <header class="projects-header">
+        <div class="header-left">
+          <div class="brand">
+            <span class="brand-logo">◈</span>
+            <h1>CAD Agent</h1>
+          </div>
+          <nav class="top-nav" aria-label="Main navigation">
+            <a href="/" class="top-nav-tab">Projects</a>
+            <a href="/spending" class="top-nav-tab active" aria-current="page">Spending</a>
+          </nav>
+        </div>
+        <div class="projects-header-actions">
+          <button type="button" id="spending-refresh-btn" class="quiet refresh-btn" title="Refresh balances and spending">
+            <span class="refresh-glyph" aria-hidden="true">↻</span>
+            <span>Refresh</span>
+          </button>
+        </div>
+      </header>
+      <div id="preflight-banner" class="preflight-banner" hidden></div>
+
+      <section class="spending-section" aria-labelledby="providers-heading">
+        <div class="spending-section-header">
+          <h2 id="providers-heading">Provider Accounts</h2>
+        </div>
+        <div id="provider-balances-grid" class="provider-balances-grid">
+          <div class="spending-loading">Loading provider balances…</div>
+        </div>
+      </section>
+
+      <section class="spending-section" aria-labelledby="projects-spending-heading">
+        <div class="spending-section-header">
+          <h2 id="projects-spending-heading">Project Spending</h2>
+          <div id="period-tabs" class="period-tabs" role="group" aria-label="Spending time period">
+            <button type="button" class="period-tab" data-period="today" aria-pressed="false">Today</button>
+            <button type="button" class="period-tab" data-period="week" aria-pressed="false">This Week</button>
+            <button type="button" class="period-tab" data-period="month" aria-pressed="false">This Month</button>
+            <button type="button" class="period-tab active" data-period="all" aria-pressed="true">All Time</button>
+          </div>
+        </div>
+
+        <div id="spending-summary-strip" class="spending-summary-strip" aria-live="polite">
+          <div class="summary-stat">
+            <span class="summary-label">Tracked Cost</span>
+            <strong id="summary-cost" class="summary-value">—</strong>
+            <span id="summary-cost-sub" class="summary-sub"></span>
+          </div>
+          <div class="summary-stat">
+            <span class="summary-label">Tokens</span>
+            <strong id="summary-tokens" class="summary-value">—</strong>
+            <span id="summary-tokens-sub" class="summary-sub"></span>
+          </div>
+          <div class="summary-stat">
+            <span class="summary-label">Cache Hit</span>
+            <strong id="summary-cache" class="summary-value">—</strong>
+            <span id="summary-cache-sub" class="summary-sub"></span>
+          </div>
+          <div class="summary-stat">
+            <span class="summary-label">LLM Calls</span>
+            <strong id="summary-calls" class="summary-value">—</strong>
+            <span id="summary-calls-sub" class="summary-sub"></span>
+          </div>
+        </div>
+
+        <div id="project-spending-container" class="spending-table-wrap">
+          <div class="spending-loading">Loading project spending…</div>
+        </div>
+      </section>
+    </main>
+
+    <script src="{{ url_for('static', filename='js/stream-client.js') }}?v={{ cache_bust }}"></script>
+    <script type="module" src="{{ url_for('static', filename='js/spending.js') }}?v={{ cache_bust }}"></script>
+  </body>
+</html>
