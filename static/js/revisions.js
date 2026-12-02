@@ -1,13 +1,48 @@
-import { api, escapeHTML } from './utils.js';
+import {
+  api,
+  escapeHTML,
+  copyTextToClipboard,
+  formatShortDate,
+  registerOpenScadHighlight,
+} from './utils.js';
 
 const historyDrawer = document.querySelector('#history-drawer');
+const historyBackdrop = document.querySelector('#history-backdrop');
 const revisionsContent = document.querySelector('#revisions-content');
 const historyBtn = document.querySelector('#history-btn');
 const historyCloseBtn = document.querySelector('#history-close');
 
+const inspectModal = document.querySelector('#revision-inspect-modal');
+const inspectTitle = document.querySelector('#revision-inspect-title');
+const inspectMeta = document.querySelector('#revision-inspect-meta');
+const inspectTabDiff = document.querySelector('#rev-inspect-tab-diff');
+const inspectTabCode = document.querySelector('#rev-inspect-tab-code');
+const inspectCopyBtn = document.querySelector('#rev-inspect-copy');
+const inspectCloseBtn = document.querySelector('#rev-inspect-close');
+const inspectBody = document.querySelector('#revision-inspect-body');
+
 let currentGetProject = () => '';
 let currentOnRestoreSuccess = async () => {};
 let currentAddMessage = () => {};
+
+let inspectState = {
+  project: '',
+  rev: null,
+  mode: 'diff',
+  diffText: null,
+  codeText: null,
+  rawCopyText: '',
+};
+
+export function isRevisionInspectOpen() {
+  return Boolean(inspectModal && !inspectModal.hidden);
+}
+
+export function closeRevisionInspectModal() {
+  if (!inspectModal) return;
+  inspectModal.hidden = true;
+  inspectModal.setAttribute('aria-hidden', 'true');
+}
 
 export function isRevisionsDrawerOpen() {
   return Boolean(historyDrawer && !historyDrawer.hidden);
@@ -15,6 +50,7 @@ export function isRevisionsDrawerOpen() {
 
 export function closeRevisionsDrawer() {
   if (historyDrawer) historyDrawer.hidden = true;
+  if (historyBackdrop) historyBackdrop.hidden = true;
   historyBtn?.setAttribute('aria-pressed', 'false');
   historyBtn?.setAttribute('aria-expanded', 'false');
 }
@@ -22,9 +58,134 @@ export function closeRevisionsDrawer() {
 export function openRevisionsDrawer() {
   if (!historyDrawer) return;
   historyDrawer.hidden = false;
+  if (historyBackdrop) historyBackdrop.hidden = false;
   historyBtn?.setAttribute('aria-pressed', 'true');
   historyBtn?.setAttribute('aria-expanded', 'true');
   loadRevisions();
+}
+
+function setInspectCopyText(text) {
+  inspectState.rawCopyText = text || '';
+  if (inspectCopyBtn) inspectCopyBtn.disabled = !inspectState.rawCopyText;
+}
+
+function renderDiffContent(rawDiff) {
+  if (!rawDiff || !rawDiff.trim()) {
+    setInspectCopyText('');
+    inspectBody.innerHTML = '<div class="panel-empty">No diff (initial revision or identical to parent).</div>';
+    return;
+  }
+  setInspectCopyText(rawDiff);
+  const pre = document.createElement('pre');
+  pre.className = 'revision-modal-pre revision-diff-view';
+  const lines = rawDiff.replace(/\r?\n$/, '').split('\n');
+  for (const line of lines) {
+    const div = document.createElement('div');
+    div.className = 'diff-line';
+    if (line.startsWith('+++ ') || line.startsWith('--- ')) div.classList.add('diff-file');
+    else if (line.startsWith('+')) div.classList.add('diff-add');
+    else if (line.startsWith('-')) div.classList.add('diff-del');
+    else if (line.startsWith('@@')) div.classList.add('diff-hunk');
+    else div.classList.add('diff-ctx');
+    div.textContent = line || ' ';
+    pre.appendChild(div);
+  }
+  inspectBody.replaceChildren(pre);
+}
+
+function renderCodeContent(source) {
+  setInspectCopyText(source);
+  if (!source) {
+    inspectBody.innerHTML = '<div class="panel-empty">No source code stored for this revision.</div>';
+    return;
+  }
+  const pre = document.createElement('pre');
+  pre.className = 'revision-modal-pre revision-code-view';
+  const code = document.createElement('code');
+  code.className = 'language-openscad';
+  registerOpenScadHighlight();
+  if (typeof window !== 'undefined' && window.hljs && window.hljs.getLanguage('openscad')) {
+    code.innerHTML = window.hljs.highlight(source, { language: 'openscad', ignoreIllegals: true }).value;
+  } else {
+    code.textContent = source;
+  }
+  pre.appendChild(code);
+  inspectBody.replaceChildren(pre);
+}
+
+async function renderInspectMode(mode) {
+  if (!inspectModal || !inspectBody || !inspectState.rev) return;
+  inspectState.mode = mode;
+  inspectTabDiff?.classList.toggle('active', mode === 'diff');
+  inspectTabDiff?.setAttribute('aria-selected', String(mode === 'diff'));
+  inspectTabCode?.classList.toggle('active', mode === 'code');
+  inspectTabCode?.setAttribute('aria-selected', String(mode === 'code'));
+
+  const { project, rev } = inspectState;
+  const isCurrentRequest = () => (
+    inspectState.project === project
+    && inspectState.rev?.id === rev.id
+    && inspectState.mode === mode
+  );
+
+  if (mode === 'diff') {
+    if (inspectState.diffText !== null) {
+      renderDiffContent(inspectState.diffText);
+      return;
+    }
+    setInspectCopyText('');
+    inspectBody.innerHTML = '<div class="panel-loading">Loading diff…</div>';
+    try {
+      const diffData = await api(`/api/projects/${encodeURIComponent(project)}/revisions/${encodeURIComponent(rev.id)}/diff`);
+      if (!isCurrentRequest()) return;
+      inspectState.diffText = diffData.diff || '';
+      renderDiffContent(inspectState.diffText);
+    } catch (err) {
+      if (!isCurrentRequest()) return;
+      setInspectCopyText('');
+      inspectBody.innerHTML = `<div class="panel-error">Error loading diff: ${escapeHTML(err.message)}</div>`;
+    }
+    return;
+  }
+
+  if (inspectState.codeText !== null) {
+    renderCodeContent(inspectState.codeText);
+    return;
+  }
+  setInspectCopyText('');
+  inspectBody.innerHTML = '<div class="panel-loading">Loading source code…</div>';
+  try {
+    const revDetail = await api(`/api/projects/${encodeURIComponent(project)}/revisions/${encodeURIComponent(rev.id)}`);
+    if (!isCurrentRequest()) return;
+    inspectState.codeText = revDetail.source || '';
+    renderCodeContent(inspectState.codeText);
+  } catch (err) {
+    if (!isCurrentRequest()) return;
+    setInspectCopyText('');
+    inspectBody.innerHTML = `<div class="panel-error">Error loading code: ${escapeHTML(err.message)}</div>`;
+  }
+}
+
+function openRevisionInspectModal(project, rev, mode = 'diff') {
+  if (!inspectModal) return;
+  const sameRev = inspectState.project === project && inspectState.rev?.id === rev.id;
+  if (!sameRev) {
+    inspectState = {
+      project,
+      rev,
+      mode,
+      diffText: null,
+      codeText: null,
+      rawCopyText: '',
+    };
+  }
+  if (inspectTitle) inspectTitle.textContent = `Revision ${(rev.id || '').slice(0, 8)}`;
+  if (inspectMeta) {
+    inspectMeta.textContent = rev.created_at ? formatShortDate(rev.created_at, { includeTime: true }) : '';
+  }
+  inspectModal.hidden = false;
+  inspectModal.setAttribute('aria-hidden', 'false');
+  renderInspectMode(mode);
 }
 
 export async function loadRevisions() {
@@ -110,7 +271,7 @@ export async function loadRevisions() {
 
       const meta = document.createElement('div');
       meta.className = 'revision-meta';
-      meta.textContent = rev.created_at ? new Date(rev.created_at).toLocaleString() : '';
+      meta.textContent = rev.created_at ? formatShortDate(rev.created_at, { includeTime: true }) : '';
       item.appendChild(meta);
 
       // Metrics line if available
@@ -152,7 +313,7 @@ export async function loadRevisions() {
       restore.addEventListener('click', async () => {
         restore.disabled = true;
         try {
-          const res = await api(`/api/projects/${encodeURIComponent(project)}/revisions/${rev.id}/restore`, {method: 'POST'});
+          const res = await api(`/api/projects/${encodeURIComponent(project)}/revisions/${encodeURIComponent(rev.id)}/restore`, {method: 'POST'});
           if (res && res.ok === false) {
             currentAddMessage(`Restore partial failure: ${res.error}`, 'error');
           }
@@ -170,85 +331,17 @@ export async function loadRevisions() {
       diffBtn.type = 'button';
       diffBtn.className = 'quiet';
       diffBtn.textContent = 'Diff';
+      diffBtn.addEventListener('click', () => openRevisionInspectModal(project, rev, 'diff'));
       actions.appendChild(diffBtn);
 
       const codeBtn = document.createElement('button');
       codeBtn.type = 'button';
       codeBtn.className = 'quiet';
       codeBtn.textContent = 'Code';
+      codeBtn.addEventListener('click', () => openRevisionInspectModal(project, rev, 'code'));
       actions.appendChild(codeBtn);
 
       item.appendChild(actions);
-
-      // Expandable panel container
-      const expandPanel = document.createElement('div');
-      expandPanel.className = 'revision-expand-panel';
-      expandPanel.hidden = true;
-      item.appendChild(expandPanel);
-
-      diffBtn.addEventListener('click', async () => {
-        if (!expandPanel.hidden && expandPanel.dataset.mode === 'diff') {
-          expandPanel.hidden = true;
-          expandPanel.dataset.mode = '';
-          return;
-        }
-        expandPanel.dataset.mode = 'diff';
-        expandPanel.hidden = false;
-        expandPanel.innerHTML = '<div class="panel-loading">Loading diff…</div>';
-        try {
-          const diffData = await api(`/api/projects/${encodeURIComponent(project)}/revisions/${rev.id}/diff`);
-          const rawDiff = diffData.diff || '';
-          if (!rawDiff.trim()) {
-            expandPanel.innerHTML = '<div class="panel-empty">No diff (initial revision or identical).</div>';
-            return;
-          }
-          const diffLines = rawDiff.split('\n');
-          const pre = document.createElement('pre');
-          pre.className = 'revision-diff-view';
-          for (const line of diffLines) {
-            const div = document.createElement('div');
-            div.className = 'diff-line';
-            if (line.startsWith('+') && !line.startsWith('+++')) div.classList.add('diff-add');
-            else if (line.startsWith('-') && !line.startsWith('---')) div.classList.add('diff-del');
-            else if (line.startsWith('@@')) div.classList.add('diff-hunk');
-            else div.classList.add('diff-ctx');
-            div.textContent = line;
-            pre.appendChild(div);
-          }
-          expandPanel.replaceChildren(pre);
-        } catch (err) {
-          expandPanel.innerHTML = `<div class="panel-error">Error loading diff: ${escapeHTML(err.message)}</div>`;
-        }
-      });
-
-      codeBtn.addEventListener('click', async () => {
-        if (!expandPanel.hidden && expandPanel.dataset.mode === 'code') {
-          expandPanel.hidden = true;
-          expandPanel.dataset.mode = '';
-          return;
-        }
-        expandPanel.dataset.mode = 'code';
-        expandPanel.hidden = false;
-        expandPanel.innerHTML = '<div class="panel-loading">Loading code…</div>';
-        try {
-          const revDetail = await api(`/api/projects/${encodeURIComponent(project)}/revisions/${rev.id}`);
-          const source = revDetail.source || '';
-          const pre = document.createElement('pre');
-          pre.className = 'revision-code-view';
-          const code = document.createElement('code');
-          code.className = 'language-openscad';
-          if (typeof hljs !== 'undefined' && hljs.getLanguage('openscad')) {
-            code.innerHTML = hljs.highlight(source, { language: 'openscad' }).value;
-          } else {
-            code.textContent = source;
-          }
-          pre.appendChild(code);
-          expandPanel.replaceChildren(pre);
-        } catch (err) {
-          expandPanel.innerHTML = `<div class="panel-error">Error loading code: ${escapeHTML(err.message)}</div>`;
-        }
-      });
-
       list.appendChild(item);
     }
     revisionsContent.appendChild(list);
@@ -275,5 +368,17 @@ export function initRevisions({ getProject, onRestoreSuccess, addMessage }) {
   });
 
   historyCloseBtn?.addEventListener('click', closeRevisionsDrawer);
+  historyBackdrop?.addEventListener('click', closeRevisionsDrawer);
+
+  inspectTabDiff?.addEventListener('click', () => renderInspectMode('diff'));
+  inspectTabCode?.addEventListener('click', () => renderInspectMode('code'));
+  inspectCloseBtn?.addEventListener('click', closeRevisionInspectModal);
+  inspectModal?.addEventListener('click', (e) => {
+    if (e.target === inspectModal) closeRevisionInspectModal();
+  });
+  inspectCopyBtn?.addEventListener('click', async () => {
+    if (!inspectState.rawCopyText) return;
+    await copyTextToClipboard(inspectState.rawCopyText, inspectCopyBtn);
+  });
 }
 

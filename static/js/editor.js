@@ -1,16 +1,19 @@
-import { api, flashButtonFeedback, copyTextToClipboard } from './utils.js';
+import { api, escapeHTML, flashButtonFeedback, copyTextToClipboard, registerOpenScadHighlight } from './utils.js';
 
 let currentGetProject = () => '';
 let currentViewer = null;
 let currentOnBuildSuccess = null;
 let currentAddMessage = () => {};
 
+const viewerPanel = document.querySelector('.viewer-panel');
 const viewTab3d = document.querySelector('#view-tab-3d');
 const viewTabCode = document.querySelector('#view-tab-code');
 const codeDirtyDot = document.querySelector('#code-dirty-dot');
 const codeView = document.querySelector('#code-view');
 const viewerContainer = document.querySelector('#viewer');
 const codeEditor = document.querySelector('#code-editor');
+const codeHighlight = document.querySelector('#code-highlight');
+const codeHighlightInner = codeHighlight?.querySelector('code') || null;
 const codeGutter = document.querySelector('#code-gutter');
 const codeStats = document.querySelector('#code-stats');
 const saveCodeBtn = document.querySelector('#save-code-btn');
@@ -22,21 +25,52 @@ let codeDirty = false;
 // True while this tab's own PUT is in flight: its ``revision_updated`` echo
 // can arrive before the response clears ``codeDirty``.
 let saveInFlight = false;
+let lastGutterLineCount = 0;
 const REMOTE_CONFLICT_NOTE = ' · remote revision saved, unsaved edits kept';
 
 export function isCodeDirty() {
   return codeDirty;
 }
 
-export function updateCodeGutter() {
+export function syncCodeScroll() {
+  if (!codeEditor) return;
+  if (codeGutter) codeGutter.scrollTop = codeEditor.scrollTop;
+  if (codeHighlight) {
+    codeHighlight.scrollTop = codeEditor.scrollTop;
+    codeHighlight.scrollLeft = codeEditor.scrollLeft;
+  }
+}
+
+export function updateCodeHighlight({ syncScroll = true } = {}) {
+  if (!codeHighlightInner || !codeEditor) return;
+  const source = codeEditor.value || '';
+  if (!source) {
+    codeHighlightInner.textContent = '';
+    if (syncScroll) syncCodeScroll();
+    return;
+  }
+  const trailing = source.endsWith('\n') ? `${source} ` : source;
+  registerOpenScadHighlight();
+  if (typeof window !== 'undefined' && window.hljs && window.hljs.getLanguage('openscad')) {
+    codeHighlightInner.innerHTML = window.hljs.highlight(trailing, { language: 'openscad', ignoreIllegals: true }).value;
+  } else {
+    codeHighlightInner.innerHTML = escapeHTML(trailing);
+  }
+  if (syncScroll) syncCodeScroll();
+}
+
+export function updateCodeGutter({ syncScroll = true } = {}) {
   if (!codeGutter || !codeEditor) return;
   const lineCount = (codeEditor.value || '').split('\n').length;
-  let nums = '';
-  for (let i = 1; i <= lineCount; i++) {
-    nums += `<div>${i}</div>`;
+  if (lineCount !== lastGutterLineCount) {
+    let nums = '';
+    for (let i = 1; i <= lineCount; i++) {
+      nums += `<div>${i}</div>`;
+    }
+    codeGutter.innerHTML = nums;
+    lastGutterLineCount = lineCount;
   }
-  codeGutter.innerHTML = nums;
-  codeGutter.scrollTop = codeEditor.scrollTop;
+  if (syncScroll) syncCodeScroll();
 }
 
 export function updateCodeStats() {
@@ -45,7 +79,9 @@ export function updateCodeStats() {
   const chars = codeEditor.value.length;
   codeStats.textContent = `${lines} lines · ${chars} chars${codeDirty ? ' (unsaved)' : ''}`;
   if (codeDirtyDot) codeDirtyDot.hidden = !codeDirty;
-  updateCodeGutter();
+  updateCodeGutter({ syncScroll: false });
+  updateCodeHighlight({ syncScroll: false });
+  syncCodeScroll();
 }
 
 /**
@@ -105,6 +141,7 @@ export async function saveModelCode() {
 
 export function setViewerMode(mode) {
   const isCode = mode === 'code';
+  if (viewerPanel) viewerPanel.dataset.viewerMode = isCode ? 'code' : '3d';
   if (viewTab3d) {
     viewTab3d.classList.toggle('active', !isCode);
     viewTab3d.setAttribute('aria-selected', String(!isCode));
@@ -121,6 +158,7 @@ export function setViewerMode(mode) {
   }
   codeEditor?.focus();
   updateCodeGutter();
+  updateCodeHighlight();
   return codeDirty ? Promise.resolve() : loadModelCode();
 }
 
@@ -170,7 +208,7 @@ export async function jumpToEditorLine(lineNumber, popoverToClose = null) {
   codeEditor.setSelectionRange(charPos, targetEnd);
   const lineHeight = 19.5;
   codeEditor.scrollTop = Math.max(0, (lineNumber - 4) * lineHeight);
-  if (codeGutter) codeGutter.scrollTop = codeEditor.scrollTop;
+  syncCodeScroll();
   if (popoverToClose) popoverToClose.hidden = true;
 }
 
@@ -179,13 +217,12 @@ export function initEditor({ getProject, viewer, onBuildSuccess, addMessage }) {
   currentViewer = viewer;
   currentOnBuildSuccess = onBuildSuccess;
   currentAddMessage = addMessage;
+  registerOpenScadHighlight();
 
   viewTab3d?.addEventListener('click', () => setViewerMode('3d'));
   viewTabCode?.addEventListener('click', () => setViewerMode('code'));
 
-  codeEditor?.addEventListener('scroll', () => {
-    if (codeGutter) codeGutter.scrollTop = codeEditor.scrollTop;
-  });
+  codeEditor?.addEventListener('scroll', syncCodeScroll);
 
   codeEditor?.addEventListener('input', () => {
     codeDirty = true;

@@ -1,26 +1,6 @@
-import { escapeHTML } from './utils.js';
+import { escapeHTML, registerOpenScadHighlight } from './utils.js';
 
-if (typeof hljs !== 'undefined' && !hljs.getLanguage('openscad')) {
-  hljs.registerLanguage('openscad', (h) => ({
-    name: 'OpenSCAD',
-    aliases: ['scad'],
-    keywords: {
-      keyword: 'module function if else for let each intersection difference union render linear_extrude rotate_extrude cylinder cube sphere polyhedron square circle polygon text hull minkowski mirror multmatrix rotate scale translate offset projection surface color',
-      built_in: 'echo search str len concat lookup version version_num parent_module',
-      literal: 'true false undef PI'
-    },
-    contains: [
-      h.C_LINE_COMMENT_MODE,
-      h.C_BLOCK_COMMENT_MODE,
-      h.QUOTE_STRING_MODE,
-      h.C_NUMBER_MODE,
-      {
-        className: 'variable',
-        begin: '\\$[a-zA-Z0-9_]+'
-      }
-    ]
-  }));
-}
+registerOpenScadHighlight();
 
 if (typeof marked !== 'undefined') {
   marked.setOptions({

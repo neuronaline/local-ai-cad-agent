@@ -28,6 +28,11 @@
             </svg>
             <input id="project-search" type="search" placeholder="Search projects…" aria-label="Search projects" autocomplete="off">
           </div>
+          <select id="project-sort" class="project-sort-select" aria-label="Sort projects" title="Sort projects">
+            <option value="modified" selected>Recent</option>
+            <option value="name">Name A–Z</option>
+            <option value="created">Newest</option>
+          </select>
           <button id="new-project-btn" class="primary new-btn">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
               <path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>

@@ -1,23 +1,41 @@
-import { api, escapeHTML, checkPreflight } from './utils.js';
+import { api, escapeHTML, checkPreflight, formatShortDate } from './utils.js';
 
 const grid = document.querySelector('#projects-grid');
-
-function formatDate(iso) {
-  if (!iso) return '—';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '—';
-  const now = new Date();
-  const diffMs = now - date;
-  const diffDays = Math.floor(diffMs / 86400000);
-  if (diffDays <= 0) return 'Today';
-  if (diffDays === 1) return 'Yesterday';
-  if (diffDays < 7) return `${diffDays} days ago`;
-  return date.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
-}
-
 const searchInput = document.querySelector('#project-search');
+const sortSelect = document.querySelector('#project-sort');
 const projectsCount = document.querySelector('#projects-count');
 let allProjects = [];
+
+const SORT_STORAGE_KEY = 'cad_projects_sort';
+let currentSort = 'modified';
+try {
+  const saved = localStorage.getItem(SORT_STORAGE_KEY);
+  if (saved && ['modified', 'name', 'created'].includes(saved)) {
+    currentSort = saved;
+  }
+} catch {}
+if (sortSelect) sortSelect.value = currentSort;
+
+function formatDimensions(dims) {
+  if (!Array.isArray(dims) || dims.length !== 3) return '';
+  const nums = dims.map(Number);
+  if (!nums.every(Number.isFinite) || Math.max(...nums) <= 0) return '';
+  return `${nums.map(d => (d < 10 && !Number.isInteger(d) ? d.toFixed(1) : Math.round(d))).join('×')} mm`;
+}
+
+function placeholderPreviewHtml(hasModel) {
+  return `<div class="card-thumb-placeholder" aria-hidden="true">
+    <span class="card-glyph">${hasModel ? '◈' : '◇'}</span>
+    <span class="card-thumb-hint">${hasModel ? '3D Model' : 'Empty project'}</span>
+  </div>`;
+}
+
+function verificationBadgeHtml(status) {
+  if (status === 'pass') return '<span class="card-status-pill is-pass" title="Geometry verified">✓ Verified</span>';
+  if (status === 'warn') return '<span class="card-status-pill is-warn" title="Printability warning">⚠ Warning</span>';
+  if (status === 'fail') return '<span class="card-status-pill is-fail" title="Verification critical issue">✕ Issue</span>';
+  return '';
+}
 
 function cardTemplate(project) {
   const name = escapeHTML(project.name);
@@ -25,17 +43,28 @@ function cardTemplate(project) {
   const runningBadge = project.is_running
     ? '<span class="running-badge" title="Agent task running"><span class="running-dot"></span> Running</span>'
     : '';
+  const statusPill = runningBadge || verificationBadgeHtml(project.verification_status);
+  const dimsLabel = formatDimensions(project.dimensions_mm);
+  const dimsBadge = dimsLabel ? `<span class="card-dims-pill">${escapeHTML(dimsLabel)}</span>` : '';
+
+  const previewHtml = project.has_thumbnail
+    ? `<img class="card-thumb-img" src="/api/projects/${encodedName}/thumbnail${project.thumbnail_version ? `?v=${encodeURIComponent(project.thumbnail_version)}` : ''}" alt="${name} preview" data-has-model="${project.has_model ? 'true' : 'false'}" loading="lazy">`
+    : placeholderPreviewHtml(project.has_model);
+
+  const modifiedLabel = formatShortDate(project.modified_at, { relative: true });
+  const createdTitle = project.created_at ? `Created ${formatShortDate(project.created_at)}` : '';
+
   return `
     <div class="project-card" data-name="${name}">
-      <div class="card-header">
-        <span class="card-glyph" aria-hidden="true">◈</span>
-        ${runningBadge}
-      </div>
+      <a href="/project/${encodedName}" class="card-preview" tabindex="-1" aria-hidden="true">
+        ${previewHtml}
+        ${statusPill ? `<div class="card-preview-badges">${statusPill}</div>` : ''}
+      </a>
       <a href="/project/${encodedName}" class="card-body">
         <h3 class="card-name" title="${name}">${name}</h3>
         <div class="card-meta">
-          <span class="card-date">Modified ${formatDate(project.modified_at)}</span>
-          <span class="card-date card-date-sub">Created ${formatDate(project.created_at)}</span>
+          <span class="card-date" title="${escapeHTML(createdTitle)}">Modified ${escapeHTML(modifiedLabel)}</span>
+          ${dimsBadge}
         </div>
       </a>
       <div class="card-footer">
@@ -63,6 +92,32 @@ function cardTemplate(project) {
   `;
 }
 
+function compareProjectNames(a, b) {
+  return String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base', numeric: true });
+}
+
+function sortProjectList(list) {
+  return [...list].sort((a, b) => {
+    if (currentSort === 'name') {
+      return compareProjectNames(a, b);
+    }
+    if (currentSort === 'created') {
+      const aTime = a.created_at ? Date.parse(a.created_at) || 0 : 0;
+      const bTime = b.created_at ? Date.parse(b.created_at) || 0 : 0;
+      if (bTime !== aTime) return bTime - aTime;
+      return compareProjectNames(a, b);
+    }
+    // Default: Recently Modified first (running projects stay on top)
+    if (Boolean(a.is_running) !== Boolean(b.is_running)) {
+      return a.is_running ? -1 : 1;
+    }
+    const aTime = a.modified_at ? Date.parse(a.modified_at) || 0 : 0;
+    const bTime = b.modified_at ? Date.parse(b.modified_at) || 0 : 0;
+    if (bTime !== aTime) return bTime - aTime;
+    return compareProjectNames(a, b);
+  });
+}
+
 async function loadProjects() {
   try {
     const data = await api('/api/projects');
@@ -75,9 +130,11 @@ async function loadProjects() {
 
 function filterAndRenderProjects() {
   const query = (searchInput?.value || '').trim().toLowerCase();
-  const filtered = query
-    ? allProjects.filter(p => p.name.toLowerCase().includes(query))
-    : allProjects;
+  const filtered = sortProjectList(
+    query
+      ? allProjects.filter(p => p.name.toLowerCase().includes(query))
+      : allProjects
+  );
 
   if (projectsCount) {
     if (!allProjects.length) {
@@ -119,6 +176,19 @@ function filterAndRenderProjects() {
 }
 
 searchInput?.addEventListener('input', () => filterAndRenderProjects());
+sortSelect?.addEventListener('change', () => {
+  currentSort = sortSelect.value || 'modified';
+  try { localStorage.setItem(SORT_STORAGE_KEY, currentSort); } catch {}
+  filterAndRenderProjects();
+});
+
+grid.addEventListener('error', (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.classList.contains('card-thumb-img')) return;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = placeholderPreviewHtml(img.dataset.hasModel === 'true');
+  img.replaceWith(tpl.content);
+}, true);
 
 grid.addEventListener('click', (e) => {
   if (e.target.closest('#clear-search-btn')) {
@@ -297,16 +367,30 @@ function setProjectsRunning(names, isRunning) {
   if (changed) filterAndRenderProjects();
 }
 
+let projectsReloadTimer = null;
+function scheduleProjectsReload() {
+  if (projectsReloadTimer) clearTimeout(projectsReloadTimer);
+  projectsReloadTimer = setTimeout(() => {
+    projectsReloadTimer = null;
+    loadProjects();
+  }, 400);
+}
+
 function initStream() {
   // No project scope: the dashboard needs every project's lifecycle events.
   window.connectSharedStream({
     onEvent: (type, data) => {
       if (type === 'project_created' || type === 'project_deleted' || type === 'project_renamed') {
         loadProjects();
+      } else if (type === 'preview_updated' || type === 'revision_updated') {
+        scheduleProjectsReload();
       } else if (type === 'agent_status' && data?.project) {
-        setProjectsRunning([data.project], !IDLE_STATUSES.has(data.status));
+        const isRunning = !IDLE_STATUSES.has(data.status);
+        setProjectsRunning([data.project], isRunning);
+        if (!isRunning) scheduleProjectsReload();
       } else if (type === 'agent_stopped') {
         setProjectsRunning(data?.affected_projects || (data?.project ? [data.project] : []), false);
+        scheduleProjectsReload();
       }
     },
   });

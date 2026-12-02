@@ -31,13 +31,15 @@
           </div>
         </header>
         <div id="preflight-banner" class="preflight-banner" hidden></div>
-        <div id="chat-feed" class="chat-feed" aria-live="polite"></div>
-        <button id="scroll-bottom-btn" type="button" class="scroll-bottom-btn" hidden title="Scroll to bottom" aria-label="Scroll to bottom">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <path d="M12 5v14m0 0 6-6m-6 6-6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span id="scroll-bottom-badge" class="scroll-badge" hidden></span>
-        </button>
+        <div class="chat-feed-wrap">
+          <div id="chat-feed" class="chat-feed" aria-live="polite"></div>
+          <button id="scroll-bottom-btn" type="button" class="scroll-bottom-btn" hidden title="Scroll to bottom" aria-label="Scroll to bottom">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M12 5v14m0 0 6-6m-6 6-6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="scroll-bottom-badge" class="scroll-badge" hidden></span>
+          </button>
+        </div>
         <template id="chat-empty">
           <div class="empty-state">
             <strong>{{ project_name }}</strong>
@@ -50,6 +52,19 @@
             </div>
           </div>
         </template>
+        <template id="chat-empty-model">
+          <div class="empty-state empty-state-model">
+            <strong>{{ project_name }}</strong>
+            <span>Model loaded. Ask for an edit, tolerance check, or export.</span>
+            <div class="example-prompts">
+              <span class="example-label">Quick Actions</span>
+              <button type="button" class="example-prompt" data-prompt="/audit">Audit geometry &amp; printability (/audit)</button>
+              <button type="button" class="example-prompt" data-prompt="/3mf">Export ready-to-print 3MF (/3mf)</button>
+              <button type="button" class="example-prompt" data-prompt="Check wall thicknesses, overhangs, and clearances for my printer profile and suggest improvements.">Check walls, overhangs &amp; tolerances</button>
+              <button type="button" class="example-prompt" data-prompt="Add subtle chamfers and fillets to sharp outer edges without changing mounting dimensions.">Add chamfers &amp; fillets to outer edges</button>
+            </div>
+          </div>
+        </template>
         <div id="question-area"></div>
         <div id="usage-bar" class="usage-bar" hidden aria-label="Token usage and context memory">
           <div id="usage-pill-context" class="usage-pill usage-pill-context" hidden>
@@ -57,13 +72,21 @@
             <span id="usage-context-track" class="context-meter-track" aria-hidden="true"><span id="usage-context-fill" class="context-meter-fill"></span></span>
             <span id="usage-context-metrics" class="usage-pill-metrics"></span>
           </div>
-          <div id="usage-pill-turn" class="usage-pill" hidden>
-            <span class="usage-pill-label">Last Turn</span>
-            <span id="usage-turn-metrics" class="usage-pill-metrics"></span>
-          </div>
-          <div id="usage-pill-total" class="usage-pill" hidden>
-            <span class="usage-pill-label">All Chat</span>
-            <span id="usage-total-metrics" class="usage-pill-metrics"></span>
+          <div class="usage-summary-wrap">
+            <button id="usage-details-btn" type="button" class="usage-pill usage-summary-btn" hidden aria-expanded="false" aria-controls="usage-details-popover" title="Click for token & cache breakdown">
+              <span id="usage-summary-metrics" class="usage-pill-metrics"></span>
+              <span class="usage-chevron" aria-hidden="true">▴</span>
+            </button>
+            <div id="usage-details-popover" class="usage-details-popover" hidden role="dialog" aria-label="Token usage breakdown">
+              <div id="usage-pill-turn" class="usage-detail-row" hidden>
+                <span class="usage-pill-label">Last Turn</span>
+                <span id="usage-turn-metrics" class="usage-pill-metrics"></span>
+              </div>
+              <div id="usage-pill-total" class="usage-detail-row" hidden>
+                <span class="usage-pill-label">All Chat</span>
+                <span id="usage-total-metrics" class="usage-pill-metrics"></span>
+              </div>
+            </div>
           </div>
         </div>
         <form id="chat-form" class="composer">
@@ -137,7 +160,7 @@
         </div>
       </section>
       <div id="panel-resizer" class="panel-resizer" role="separator" aria-orientation="vertical" aria-label="Resize panels" tabindex="0"></div>
-      <section class="viewer-panel">
+      <section class="viewer-panel" data-viewer-mode="3d" data-has-model="false">
         <header class="viewer-toolbar">
           <div class="viewer-title">
             <div class="viewer-tabs" role="tablist" aria-label="Viewer modes">
@@ -165,14 +188,14 @@
           </div>
           <div class="viewer-actions" aria-label="Preview controls">
             <div class="toolbar-group display-tools-group" role="group" aria-label="Display and screenshot tools">
-              <button id="toggle-wireframe" type="button" class="quiet toolbar-pill icon-only" aria-pressed="false" title="Toggle wireframe" aria-label="Toggle wireframe">
+              <button id="toggle-wireframe" type="button" class="quiet toolbar-pill icon-only" aria-pressed="false" title="Toggle wireframe" aria-label="Toggle wireframe" disabled>
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                   <path d="m21 16-9 5-9-5V8l9-5 9 5v8z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
                   <path d="M12 3v18M3 8l18 8M3 16l18-8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" opacity="0.6"/>
                 </svg>
                 <span class="sr-only">Wireframe</span>
               </button>
-              <button id="toggle-grid" type="button" class="quiet toolbar-pill icon-only" aria-pressed="true" title="Toggle grid" aria-label="Toggle grid">
+              <button id="toggle-grid" type="button" class="quiet toolbar-pill icon-only" aria-pressed="true" title="Toggle grid" aria-label="Toggle grid" disabled>
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                   <path d="M3 3h18v18H3zM3 9h18M3 15h18M9 3v18M15 3v18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
                 </svg>
@@ -294,19 +317,42 @@
           </div>
           <div class="code-editor-layout">
             <div id="code-gutter" class="code-gutter" aria-hidden="true"></div>
-            <textarea id="code-editor" class="code-editor" spellcheck="false" placeholder="// No model.scad found"></textarea>
+            <div class="code-editor-stage">
+              <pre id="code-highlight" class="code-highlight" aria-hidden="true"><code class="language-openscad"></code></pre>
+              <textarea id="code-editor" class="code-editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="// No model.scad found"></textarea>
+            </div>
           </div>
         </div>
       </section>
     </main>
+    <div id="history-backdrop" class="drawer-backdrop" hidden></div>
     <aside id="history-drawer" class="history-drawer" hidden>
       <header class="drawer-header">
         <h2>Revisions</h2>
-        <button id="history-close" type="button" class="quiet" title="Close" aria-label="Close">✕</button>
+        <button id="history-close" type="button" class="quiet icon-only" title="Close" aria-label="Close">✕</button>
       </header>
       <div id="revisions-content" class="drawer-content"></div>
     </aside>
-    <div id="image-preview-modal" class="modal" hidden aria-hidden="true" role="dialog" aria-label="Image preview">
+    <div id="revision-inspect-modal" class="modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="revision-inspect-title">
+      <div class="modal-content revision-inspect-modal-content">
+        <div class="modal-header revision-inspect-header">
+          <div class="revision-inspect-heading">
+            <h3 id="revision-inspect-title">Revision</h3>
+            <span id="revision-inspect-meta" class="revision-inspect-meta"></span>
+          </div>
+          <div class="revision-inspect-controls">
+            <div class="viewer-tabs" role="tablist" aria-label="Revision view mode">
+              <button id="rev-inspect-tab-diff" type="button" class="viewer-tab active" role="tab" aria-selected="true">Diff</button>
+              <button id="rev-inspect-tab-code" type="button" class="viewer-tab" role="tab" aria-selected="false">Code</button>
+            </div>
+            <button id="rev-inspect-copy" type="button" class="quiet toolbar-pill" disabled><span>Copy</span></button>
+            <button id="rev-inspect-close" type="button" class="quiet icon-only" title="Close" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div id="revision-inspect-body" class="revision-inspect-body"></div>
+      </div>
+    </div>
+    <div id="image-preview-modal" class="modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-label="Image preview">
       <div class="image-modal-content">
         <div class="image-modal-header">
           <span id="image-modal-title" class="image-modal-title">Reference Image</span>
@@ -317,7 +363,7 @@
         </div>
       </div>
     </div>
-    <div id="hardware-modal" class="modal" hidden aria-hidden="true" role="dialog" aria-labelledby="hardware-modal-title">
+    <div id="hardware-modal" class="modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="hardware-modal-title">
       <div class="modal-content hardware-modal-content">
         <div class="modal-header">
           <h3 id="hardware-modal-title">Printer & Filament Preferences</h3>
@@ -354,17 +400,18 @@
             </div>
             <div class="form-group half">
               <label for="hw-nozzle">Nozzle Diameter</label>
-              <select id="hw-nozzle">
+              <input id="hw-nozzle" type="text" placeholder="e.g. 0.4mm, 0.6mm Hardened Steel" list="hw-nozzle-suggestions" autocomplete="off">
+              <datalist id="hw-nozzle-suggestions">
                 <option value="0.4mm">0.4 mm (Standard)</option>
                 <option value="0.2mm">0.2 mm (Ultra Detail)</option>
                 <option value="0.6mm">0.6 mm (High Flow)</option>
                 <option value="0.8mm">0.8 mm (Fast Draft)</option>
-              </select>
+              </datalist>
             </div>
           </div>
           <div class="form-group">
             <label for="hw-additional">Additional Print Notes & Rules</label>
-            <textarea id="hw-additional" rows="2" placeholder="e.g. 0.2mm layer height, 15% gyroid infill, no supports if possible, 3 wall perimeters"></textarea>
+            <textarea id="hw-additional" rows="4" placeholder="e.g. 0.2mm layer height, 15% gyroid infill, no supports if possible, 3 wall perimeters"></textarea>
           </div>
           <div class="modal-actions">
             <button type="button" id="hardware-modal-cancel" class="quiet">Cancel</button>
@@ -382,6 +429,7 @@
         'reasoningEffort': reasoning_effort,
         'activeModelKey': active_model_key,
         'hasProjectModel': has_project_model,
+        'hasCadModel': has_cad_model,
         'availableModels': available_models,
         'projectSpending': project_spending,
         'userPreferences': user_preferences,

@@ -66,6 +66,10 @@ export class CadViewer {
     this._needsRender = true;
     this._animating = false;
     this._contextLost = false;
+    this._userInteracted = false;
+    this._needsInitialFit = false;
+    this._lastAspect = 0;
+    this._setHasModelState(false);
 
     // GPU memory pressure (many tabs) can drop the WebGL context. Calling
     // preventDefault() lets the browser restore it; three.js re-uploads the
@@ -83,7 +87,10 @@ export class CadViewer {
       this.resize();
     });
 
-    this.controls.addEventListener('start', () => this.startAnimation());
+    this.controls.addEventListener('start', () => {
+      this._userInteracted = true;
+      this.startAnimation();
+    });
     this.controls.addEventListener('change', () => this.requestRender());
     new ResizeObserver(() => {
       this.resize();
@@ -94,6 +101,28 @@ export class CadViewer {
     });
     this.resize();
     this.startAnimation();
+  }
+
+  _setHasModelState(hasModel) {
+    const panel = this.container.closest('.viewer-panel');
+    if (panel) panel.dataset.hasModel = hasModel ? 'true' : 'false';
+    const wireframeBtn = panel?.querySelector('#toggle-wireframe');
+    const gridBtn = panel?.querySelector('#toggle-grid');
+    if (wireframeBtn) wireframeBtn.disabled = !hasModel;
+    if (gridBtn) gridBtn.disabled = !hasModel;
+  }
+
+  _computeFitDistance(largest, size = null, baseMultiplier = 2.2) {
+    const baseDist = largest * baseMultiplier;
+    const aspect = Math.max(this.camera.aspect || 1, 0.25);
+    const vFov = THREE.MathUtils.degToRad(this.camera.fov) / 2;
+    const hFov = Math.atan(Math.tan(vFov) * aspect);
+    const radius = size
+      ? 0.5 * Math.sqrt(size.x * size.x + size.y * size.y + size.z * size.z)
+      : largest * 0.62;
+    const distV = radius / Math.max(Math.sin(vFov), 0.1);
+    const distH = radius / Math.max(Math.sin(hFov), 0.1);
+    return Math.max(baseDist, distV * 1.14, distH * 1.14);
   }
 
   _buildGridHelper() {
@@ -141,9 +170,20 @@ export class CadViewer {
 
   resize() {
     const {clientWidth: width, clientHeight: height} = this.container;
-    this.camera.aspect = width / Math.max(height, 1);
+    if (width <= 0 || height <= 0) return;
+    const prevAspect = this._lastAspect;
+    const newAspect = width / height;
+    this.camera.aspect = newAspect;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height, false);
+    this._lastAspect = newAspect;
+    if (
+      this.model
+      && (this._needsInitialFit || (!this._userInteracted && prevAspect > 0 && Math.abs(newAspect - prevAspect) > 0.2))
+    ) {
+      this.fit();
+      return;
+    }
     this.requestRender();
   }
 
@@ -200,6 +240,9 @@ export class CadViewer {
     const strong = this.emptyState?.querySelector('strong');
     if (strong) strong.textContent = message;
     this.emptyState.hidden = false;
+    this._userInteracted = false;
+    this._needsInitialFit = false;
+    this._setHasModelState(false);
     this._refreshGridWarning();
     this.requestRender();
   }
@@ -230,6 +273,7 @@ export class CadViewer {
             }
             this._hideSpinner();
             const hadPreviousModel = Boolean(this.model && this.modelBounds);
+            const prevUserInteracted = this._userInteracted;
             let prevDirection = null;
             let prevDistance = null;
             if (hadPreviousModel) {
@@ -261,9 +305,15 @@ export class CadViewer {
             this.boxHelper = new THREE.BoxHelper(this.model, 0xb9c9ff);
             this.scene.add(this.model, this.boxHelper);
             this.emptyState.hidden = true;
+            this._setHasModelState(true);
+            const isVisible = this.container.clientWidth > 0 && this.container.clientHeight > 0;
             if (hadPreviousModel && prevDirection) {
+              this._userInteracted = prevUserInteracted;
+              this._needsInitialFit = false;
               this.fit({ preserveCameraAngle: true, prevDirection, prevDistance });
             } else {
+              this._userInteracted = false;
+              this._needsInitialFit = !isVisible;
               this.fit();
             }
             resolve();
@@ -295,11 +345,17 @@ export class CadViewer {
     this.camera.near = Math.max(largest / 10000, 0.001);
     this.camera.far = Math.max(10000, largest * 8);
 
+    const fitDist = this._computeFitDistance(largest, size, 2.26);
     if (options.preserveCameraAngle && options.prevDirection) {
-      const scaleDistance = Math.max(largest * 1.8, Math.min(options.prevDistance || largest * 2.2, largest * 5));
+      const maxDist = Math.max(largest * 5, fitDist * 2.5);
+      const scaleDistance = Math.max(fitDist * 0.82, Math.min(options.prevDistance || fitDist, maxDist));
       this.camera.position.copy(center).addScaledVector(options.prevDirection, scaleDistance);
     } else {
-      this.camera.position.set(center.x + largest * 1.4, center.y + largest * 1.1, center.z + largest * 1.4);
+      this._userInteracted = false;
+      this.camera.position.copy(center).addScaledVector(VIEW_DIRECTIONS.iso, fitDist);
+    }
+    if (this.container.clientWidth > 0 && this.container.clientHeight > 0) {
+      this._needsInitialFit = false;
     }
     this.camera.updateProjectionMatrix();
     this.controls.target.copy(center);
@@ -311,9 +367,11 @@ export class CadViewer {
 
   setView(view) {
     if (!this.model || !this.modelBounds) return;
-    const { center, largest } = this.modelBounds;
-    const distance = largest * 2.2;
+    const { center, size, largest } = this.modelBounds;
+    const distance = this._computeFitDistance(largest, size, 2.2);
     const direction = VIEW_DIRECTIONS[view] || VIEW_DIRECTIONS.iso;
+    this._userInteracted = true;
+    this._needsInitialFit = false;
     this.camera.position.copy(center).addScaledVector(direction, distance);
     this.controls.target.copy(center);
     this.controls.update();
@@ -365,8 +423,7 @@ export class CadViewer {
       throw new Error('No model loaded to capture.');
     }
 
-    const { center, largest } = this.modelBounds;
-    const distance = largest * 2.2;
+    const { center, size, largest } = this.modelBounds;
 
     const views = [
       { key: 'iso', label: 'ISO' },
@@ -436,6 +493,7 @@ export class CadViewer {
       this.camera.aspect = cellWidth / cellHeight;
       this.camera.updateProjectionMatrix();
       this.renderer.setSize(cellWidth, cellHeight, false);
+      const distance = this._computeFitDistance(largest, size, 2.2);
 
       for (let i = 0; i < views.length; i++) {
         const view = views[i];

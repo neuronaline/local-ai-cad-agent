@@ -1,4 +1,4 @@
-import { api, escapeHTML, checkPreflight } from './utils.js';
+import { api, escapeHTML, checkPreflight, formatCompactTokens, formatShortDate } from './utils.js';
 
 const balancesGrid = document.querySelector('#provider-balances-grid');
 const refreshAllBtn = document.querySelector('#spending-refresh-btn');
@@ -49,33 +49,12 @@ function formatTrackedCost(amount) {
 }
 
 function formatTokens(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return '0';
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
-  if (n >= 10_000) return `${Math.round(n / 1000)}k`;
-  if (n >= 1_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
-  return String(Math.round(n));
+  const formatted = formatCompactTokens(value);
+  return formatted === '—' ? '0' : formatted;
 }
 
 function formatDate(iso) {
-  if (!iso) return '—';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '—';
-  const now = new Date();
-  const diffMs = now - date;
-  const diffMins = Math.floor(diffMs / 60000);
-  if (diffMins < 1) return 'Just now';
-  if (diffMins < 60) return `${diffMins}m ago`;
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const dateStart = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const calDays = Math.round((todayStart - dateStart) / 86400000);
-  if (calDays <= 0) {
-    const diffHours = Math.max(1, Math.floor(diffMins / 60));
-    return `${diffHours}h ago`;
-  }
-  if (calDays === 1) return 'Yesterday';
-  if (calDays < 7) return `${calDays} days ago`;
-  return date.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
+  return formatShortDate(iso, { includeTime: true, relative: true });
 }
 
 function providerShortLabel(provider) {
@@ -412,30 +391,36 @@ function renderProjectTable(report) {
   const sorted = sortProjects(projects);
   const rowsHtml = sorted.map(proj => {
     const encoded = encodeURIComponent(proj.name);
+    const callsCount = Number(proj.calls || 0);
+    const dateLabel = formatDate(proj.last_activity);
     return `
       <tr>
         <td class="col-project">
           <a href="/project/${encoded}" class="spending-project-link">${escapeHTML(proj.name)}</a>
+          <span class="mobile-row-meta">${callsCount.toLocaleString()} ${callsCount === 1 ? 'call' : 'calls'} · ${escapeHTML(dateLabel)}</span>
         </td>
         <td class="col-num">${renderCostCell(proj)}</td>
         <td class="col-num">${renderTokensCell(proj)}</td>
-        <td class="col-num">${Number(proj.calls || 0).toLocaleString()}</td>
-        <td class="col-date" title="${escapeHTML(proj.last_activity || '')}">${escapeHTML(formatDate(proj.last_activity))}</td>
+        <td class="col-num col-calls">${callsCount.toLocaleString()}</td>
+        <td class="col-date" title="${escapeHTML(proj.last_activity || '')}">${escapeHTML(dateLabel)}</td>
       </tr>
     `;
   }).join('');
 
+  const deletedCalls = Number(deleted?.calls || 0);
+  const deletedDateLabel = deleted ? formatDate(deleted.last_activity) : '';
   const deletedHtml = deleted
     ? `
       <tr class="spending-deleted-row">
         <td class="col-project">
           <span class="deleted-project-label">Deleted Projects (${Number(deleted.count || 0)})</span>
           <span class="archived-badge">Archived</span>
+          <span class="mobile-row-meta">${deletedCalls.toLocaleString()} ${deletedCalls === 1 ? 'call' : 'calls'} · ${escapeHTML(deletedDateLabel)}</span>
         </td>
         <td class="col-num">${renderCostCell(deleted)}</td>
         <td class="col-num">${renderTokensCell(deleted)}</td>
-        <td class="col-num">${Number(deleted.calls || 0).toLocaleString()}</td>
-        <td class="col-date" title="${escapeHTML(deleted.last_activity || '')}">${escapeHTML(formatDate(deleted.last_activity))}</td>
+        <td class="col-num col-calls">${deletedCalls.toLocaleString()}</td>
+        <td class="col-date" title="${escapeHTML(deleted.last_activity || '')}">${escapeHTML(deletedDateLabel)}</td>
       </tr>
     `
     : '';
@@ -453,7 +438,7 @@ function renderProjectTable(report) {
           ${sortHeader('name', 'Project', 'col-project')}
           ${sortHeader('cost', 'Cost', 'col-num')}
           ${sortHeader('tokens', 'Tokens', 'col-num')}
-          ${sortHeader('calls', 'Calls', 'col-num')}
+          ${sortHeader('calls', 'Calls', 'col-num col-calls')}
           ${sortHeader('last_activity', 'Last Active', 'col-date')}
         </tr>
       </thead>

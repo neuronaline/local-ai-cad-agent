@@ -75,6 +75,115 @@ export async function copyTextToClipboard(text, buttonEl = null) {
   }
 }
 
+export function formatCompactTokens(value, { snapContextLimit = false } = {}) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return '—';
+  if (n >= 999_500) {
+    if (snapContextLimit) {
+      if (Math.abs(n - 1_048_576) < 20_000) return '1M';
+      if (Math.abs(n - 2_097_152) < 30_000) return '2M';
+    }
+    const decimals = snapContextLimit ? 1 : 2;
+    return `${(n / 1_000_000).toFixed(decimals).replace(/\.?0+$/, '')}M`;
+  }
+  if (n >= 100_000) return `${Math.round(n / 1000)}k`;
+  if (n >= 10_000) {
+    if (snapContextLimit) {
+      return `${(Math.round((n / 1000) * 10) / 10).toFixed(1).replace(/\.0$/, '')}k`;
+    }
+    return `${Math.round(n / 1000)}k`;
+  }
+  if (n >= 1_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(Math.round(n));
+}
+
+export function formatShortDate(iso, { includeTime = false, relative = false } = {}) {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '—';
+  if (relative) {
+    const now = new Date();
+    const diffMs = now - date;
+    // Allow up to 60s of forward clock skew; genuinely future dates fall back to absolute formatting.
+    if (diffMs >= -60_000) {
+      if (diffMs <= 0) return includeTime ? 'Just now' : 'Today';
+      const diffMins = Math.floor(diffMs / 60000);
+      if (includeTime && diffMins < 1) return 'Just now';
+      if (includeTime && diffMins < 60) return `${diffMins}m ago`;
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const dateStart = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+      const calDays = Math.round((todayStart - dateStart) / 86400000);
+      if (calDays <= 0) {
+        if (includeTime) {
+          const diffHours = Math.max(1, Math.floor(diffMins / 60));
+          return `${diffHours}h ago`;
+        }
+        return 'Today';
+      }
+      if (calDays === 1) return 'Yesterday';
+      if (calDays < 7) return `${calDays} days ago`;
+    }
+  }
+  const datePart = date.toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
+  if (!includeTime) return datePart;
+  const timePart = date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  return `${datePart} · ${timePart}`;
+}
+
+export function registerOpenScadHighlight() {
+  if (typeof window === 'undefined' || typeof window.hljs === 'undefined') return false;
+  if (window.hljs.getLanguage('openscad')) return true;
+  window.hljs.registerLanguage('openscad', (hljs) => ({
+    name: 'OpenSCAD',
+    aliases: ['scad'],
+    keywords: {
+      keyword: 'module function if else for intersection_for let each assert echo include use',
+      literal: 'true false undef PI',
+      built_in:
+        'union difference intersection hull minkowski render children parent_module ' +
+        'translate rotate scale resize mirror multmatrix color offset projection ' +
+        'linear_extrude rotate_extrude surface import ' +
+        'cube sphere cylinder polyhedron circle square polygon text ' +
+        'abs sign sin cos tan acos asin atan atan2 floor round ceil ln log pow sqrt exp ' +
+        'rands min max concat lookup str chr ord search version version_num norm cross len ' +
+        'is_undef is_bool is_num is_string is_list is_function ' +
+        'cuboid cyl tube prismoid rect_tube regular_prism torus attachable attach position align anchor ' +
+        'up down left right fwd back xrot yrot zrot xmove ymove zmove xflip yflip zflip xcopies ycopies zcopies ' +
+        'rot_copies grid_copies diff tag tag_scope rounding_edge_mask chamfer_edge_mask threaded_rod threaded_nut',
+    },
+    contains: [
+      hljs.C_LINE_COMMENT_MODE,
+      hljs.C_BLOCK_COMMENT_MODE,
+      hljs.QUOTE_STRING_MODE,
+      {
+        className: 'meta',
+        begin: /\b(?:include|use)(?=\s*<)/,
+        end: /$/,
+        keywords: { keyword: 'include use' },
+        contains: [
+          { className: 'string', begin: /<[^>\n]+>/, endsParent: true },
+        ],
+      },
+      {
+        className: 'variable.language',
+        begin: /\$[a-zA-Z_][a-zA-Z0-9_]*/,
+      },
+      {
+        className: 'title.function',
+        beginKeywords: 'module function',
+        end: /\(/,
+        excludeEnd: true,
+        contains: [hljs.UNDERSCORE_TITLE_MODE],
+      },
+      {
+        className: 'number',
+        begin: /(?:\b\d+(?:\.\d*)?|\B\.\d+)(?:[eE][+-]?\d+)?\b/,
+      },
+    ],
+  }));
+  return true;
+}
+
 export async function checkPreflight(bannerEl = document.querySelector('#preflight-banner')) {
   if (!bannerEl) return;
   try {

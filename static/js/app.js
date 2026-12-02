@@ -7,6 +7,8 @@ import {
   copyTextToClipboard,
   triggerBlobDownload,
   generateUUID,
+  formatCompactTokens,
+  registerOpenScadHighlight,
 } from './utils.js';
 import {
   sanitizeHTML,
@@ -30,6 +32,8 @@ import {
   loadRevisions,
   isRevisionsDrawerOpen,
   closeRevisionsDrawer,
+  isRevisionInspectOpen,
+  closeRevisionInspectModal,
 } from './revisions.js';
 
 // ── DOM References & Config ──
@@ -54,6 +58,9 @@ const usagePillTurn = document.querySelector('#usage-pill-turn');
 const usageTurnMetrics = document.querySelector('#usage-turn-metrics');
 const usagePillTotal = document.querySelector('#usage-pill-total');
 const usageTotalMetrics = document.querySelector('#usage-total-metrics');
+const usageDetailsBtn = document.querySelector('#usage-details-btn');
+const usageSummaryMetrics = document.querySelector('#usage-summary-metrics');
+const usageDetailsPopover = document.querySelector('#usage-details-popover');
 const attachmentPreview = document.querySelector('#attachment-preview');
 const downloadModelBtn = document.querySelector('#download-model');
 const exportFormatSelect = document.querySelector('#export-format');
@@ -289,7 +296,8 @@ function updateChatWidth(width) {
 
 try {
   const savedWidth = parseInt(localStorage.getItem('cad_chat_width'), 10);
-  updateChatWidth(Number.isFinite(savedWidth) ? savedWidth : 400);
+  const defaultWidth = window.innerWidth >= 1360 ? 448 : 400;
+  updateChatWidth(Number.isFinite(savedWidth) ? savedWidth : defaultWidth);
 } catch {}
 
 const resizer = document.querySelector('#panel-resizer');
@@ -343,12 +351,44 @@ const RETRY_ICON_SVG = `
 `;
 
 // ── Chat Rendering ──
+function enhanceMessageCodeBlocks(container) {
+  if (!container) return;
+  container.querySelectorAll('pre').forEach(pre => {
+    if (pre.parentElement?.classList.contains('chat-pre-wrap')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'chat-pre-wrap';
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'pre-wrap-toggle';
+    toggle.textContent = 'Wrap';
+    toggle.title = 'Toggle line wrapping';
+    toggle.setAttribute('aria-pressed', 'false');
+    toggle.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const wrapped = pre.classList.toggle('is-wrapped');
+      toggle.setAttribute('aria-pressed', String(wrapped));
+    });
+    pre.parentNode?.insertBefore(wrap, pre);
+    wrap.append(toggle, pre);
+  });
+}
+
+function syncThoughtOnlyCardState(card) {
+  if (!card || !card.classList.contains('agent')) return;
+  const hasText = Boolean(stripToolCallTags(card._rawText || '').trim());
+  const hasThought = Boolean(card.querySelector('.thought-disclosure'));
+  const isCleanDone = card.dataset.state === 'done';
+  card.classList.toggle('is-thought-only', isCleanDone && !hasText && hasThought);
+}
+
 function renderAgentContent(item, text) {
   const clean = stripToolCallTags(text || '', { trim: false });
   const contentEl = item.querySelector('.message-content');
   if (!contentEl) return;
   if (clean.trim()) {
     contentEl.innerHTML = sanitizeHTML(marked.parse(clean));
+    enhanceMessageCodeBlocks(contentEl);
   } else if (item.dataset.state && item.dataset.state !== 'done' && !(item._rawReasoning && item.dataset.state === 'thinking')) {
     if (!contentEl.querySelector('.message-skeleton')) {
       contentEl.innerHTML = `
@@ -362,6 +402,7 @@ function renderAgentContent(item, text) {
   } else {
     contentEl.innerHTML = '';
   }
+  syncThoughtOnlyCardState(item);
 }
 
 function createThoughtDisclosure(reasoningText = '', isOpen = false) {
@@ -384,6 +425,7 @@ function createThoughtDisclosure(reasoningText = '', isOpen = false) {
   content.className = 'thought-content';
   content.dataset.raw = reasoningText;
   content.innerHTML = reasoningText && reasoningText.trim() ? sanitizeHTML(marked.parse(reasoningText)) : '';
+  enhanceMessageCodeBlocks(content);
 
   details.appendChild(summary);
   details.appendChild(content);
@@ -409,6 +451,7 @@ function ensureThoughtDisclosure(card, reasoning, isOpen = false, isLive = false
     if (content && content.dataset.raw !== cleanReasoning) {
       content.dataset.raw = cleanReasoning;
       content.innerHTML = cleanReasoning.trim() ? sanitizeHTML(marked.parse(cleanReasoning)) : '';
+      enhanceMessageCodeBlocks(content);
     }
   }
   return disclosure;
@@ -500,6 +543,7 @@ function addMessage(text, type = 'agent', options = {}) {
     const textNode = document.createElement('div');
     textNode.className = 'message-text';
     textNode.innerHTML = text && text.trim() ? sanitizeHTML(marked.parse(text)) : escapeHTML(text || '');
+    enhanceMessageCodeBlocks(textNode);
     item.appendChild(textNode);
     target.appendChild(item);
     return item;
@@ -540,7 +584,7 @@ function addMessage(text, type = 'agent', options = {}) {
   return item;
 }
 
-// ── Persistent Inline Tool Call Bubbles & Dual Token Usage ──
+// ── Persistent Inline Tool Call Bubbles ──
 const activityLabels = {
   cad_build: 'Building model',
   cad_build_and_verify: 'Building model',
@@ -787,6 +831,7 @@ function renderToolBubbleContent(bubble, item) {
   const iconEl = document.createElement('span');
   iconEl.className = `tool-status-icon ${iconClass}`;
   iconEl.setAttribute('aria-hidden', 'true');
+  iconEl.title = item.displayState || activityLabel(status);
   iconEl.textContent = iconChar;
 
   const titleEl = document.createElement('span');
@@ -797,20 +842,29 @@ function renderToolBubbleContent(bubble, item) {
   badgeEl.className = 'tool-bubble-badge';
   badgeEl.textContent = item.tool || 'tool';
 
+  const metaText = getToolShortMeta(item);
   const metaEl = document.createElement('span');
   metaEl.className = 'tool-bubble-meta';
-  metaEl.textContent = getToolShortMeta(item);
+  metaEl.textContent = metaText;
+  if (metaText) metaEl.title = metaText;
 
-  const stateEl = document.createElement('span');
-  stateEl.className = 'tool-bubble-state';
-  stateEl.textContent = item.displayState || activityLabel(status);
-
+  const isQuietCompleted = (status === 'completed' || status === 'pass') && !item.displayState;
   const chevronEl = document.createElement('span');
   chevronEl.className = 'tool-bubble-chevron';
   chevronEl.setAttribute('aria-hidden', 'true');
   chevronEl.textContent = '⌄';
 
-  summary.append(iconEl, titleEl, badgeEl, metaEl, stateEl, chevronEl);
+  if (isQuietCompleted) {
+    const srState = document.createElement('span');
+    srState.className = 'sr-only';
+    srState.textContent = activityLabel(status);
+    summary.append(iconEl, titleEl, badgeEl, metaEl, srState, chevronEl);
+  } else {
+    const stateEl = document.createElement('span');
+    stateEl.className = 'tool-bubble-state';
+    stateEl.textContent = item.displayState || activityLabel(status);
+    summary.append(iconEl, titleEl, badgeEl, metaEl, stateEl, chevronEl);
+  }
   populateToolBubbleBody(body, item);
 }
 
@@ -896,7 +950,7 @@ function markActivityRecovered(terminalStatus = 'completed') {
   }
 }
 
-// ── Context Memory & Dual Token Usage Bar ──
+// ── Context Memory & Token Usage Bar ──
 let turnUsageBuckets = [];
 
 const initialModelLimits = {};
@@ -953,25 +1007,6 @@ function applyContextSnapshot(snapshot) {
   renderUsageBar();
 }
 
-function formatContextTokens(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return '—';
-  if (n >= 1000000) {
-    if (Math.abs(n - 1048576) < 20000) return '1M';
-    if (Math.abs(n - 2097152) < 30000) return '2M';
-    const m = n / 1000000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1).replace(/\.0$/, '')}M`;
-  }
-  if (n >= 100000) {
-    return `${Math.round(n / 1000)}k`;
-  }
-  if (n >= 1000) {
-    const k = n / 1000;
-    return `${k >= 10 ? Math.round(k * 10) / 10 : Number(k.toFixed(1))}k`.replace(/\.0k$/, 'k');
-  }
-  return String(Math.round(n));
-}
-
 function renderContextPill() {
   if (!usagePillContext || !usageContextMetrics) return false;
   const used = contextState.used;
@@ -983,7 +1018,7 @@ function renderContextPill() {
   const limit = contextState.limit || inferClientContextLimit(getActiveModelKey());
   const isEst = contextState.source === 'estimated';
   const prefix = isEst ? '~' : '';
-  const usedLabel = `${prefix}${formatContextTokens(used)}`;
+  const usedLabel = `${prefix}${formatCompactTokens(used, { snapContextLimit: true })}`;
 
   if (limit && limit > 0) {
     const rawPct = (used / limit) * 100;
@@ -995,7 +1030,7 @@ function renderContextPill() {
     usagePillContext.dataset.level = level;
     if (usageContextTrack) usageContextTrack.hidden = false;
     if (usageContextFill) usageContextFill.style.width = `${clampedPct.toFixed(1)}%`;
-    usageContextMetrics.textContent = `${usedLabel} / ${formatContextTokens(limit)} · ${pctLabel}`;
+    usageContextMetrics.textContent = `${usedLabel}/${formatCompactTokens(limit, { snapContextLimit: true })} · ${pctLabel}`;
     const remaining = Math.max(0, limit - used);
     usagePillContext.title =
       `Active Context Memory${isEst ? ' (estimated baseline)' : ''} — ` +
@@ -1046,13 +1081,6 @@ function rewindUsageBucketsToUserIndex(userIndex) {
   renderUsageBar();
 }
 
-function formatTokenCount(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return '—';
-  if (n >= 10000) return `${Math.round(n / 1000)}k`;
-  return String(n);
-}
-
 function formatCost(amount) {
   if (amount == null || !Number.isFinite(Number(amount))) return '';
   const num = Number(amount);
@@ -1063,20 +1091,33 @@ function formatCost(amount) {
   return `$${num.toFixed(3)}`;
 }
 
+function resolveCacheState(prompt, cached) {
+  const hitRatePercent = prompt > 0 ? Math.round((cached / prompt) * 100) : 0;
+  const hasCached = cached > 0 || hitRatePercent > 0;
+  const cacheState = hasCached ? (hitRatePercent >= 70 ? 'hit' : 'moderate') : 'miss';
+  return { hitRatePercent, hasCached, cacheState };
+}
+
+function closeUsageDetailsPopover() {
+  if (usageDetailsPopover) usageDetailsPopover.hidden = true;
+  usageDetailsBtn?.setAttribute('aria-expanded', 'false');
+}
+
+usageDetailsBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!usageDetailsPopover) return;
+  const nextHidden = !usageDetailsPopover.hidden;
+  usageDetailsPopover.hidden = nextHidden;
+  usageDetailsBtn.setAttribute('aria-expanded', String(!nextHidden));
+});
+
 function applyUsageBadge(pillEl, metricsEl, scopeTitle, snapshot) {
   if (!pillEl || !metricsEl) return;
-  const promptLabel = formatTokenCount(snapshot.prompt);
-  const completionLabel = formatTokenCount(snapshot.completion);
-  const cachedLabel = formatTokenCount(snapshot.cached);
-  const hitRate = snapshot.prompt > 0 ? (snapshot.cached / snapshot.prompt) * 100 : 0;
-  const hitRatePercent = Math.round(hitRate);
-
-  let cacheState = 'miss';
-  let cacheLabel = ' · 0% hit';
-  if (snapshot.cached > 0 || hitRatePercent > 0) {
-    cacheState = hitRatePercent >= 80 ? 'hit' : 'partial';
-    cacheLabel = ` · ${hitRatePercent}% hit (${cachedLabel})`;
-  }
+  const promptLabel = formatCompactTokens(snapshot.prompt);
+  const completionLabel = formatCompactTokens(snapshot.completion);
+  const cachedLabel = formatCompactTokens(snapshot.cached);
+  const { hitRatePercent, hasCached, cacheState } = resolveCacheState(snapshot.prompt, snapshot.cached);
+  const cacheLabel = hasCached ? ` · ${hitRatePercent}% hit (${cachedLabel})` : ' · 0% hit';
 
   const costVal = snapshot.hasCost ? snapshot.cost : null;
   const costLabel = costVal != null ? ` · ${formatCost(costVal)}` : '';
@@ -1096,10 +1137,14 @@ function renderUsageBar() {
   if (!usageBar) return;
   const hasContext = renderContextPill();
   const activeBuckets = turnUsageBuckets.filter(b => b.calls > 0);
+  const isChatEmpty = !feed || Boolean(feed.querySelector('.empty-state')) || feed.childElementCount === 0;
+
   if (!activeBuckets.length) {
     if (usagePillTurn) usagePillTurn.hidden = true;
     if (usagePillTotal) usagePillTotal.hidden = true;
-    usageBar.hidden = !hasContext;
+    if (usageDetailsBtn) usageDetailsBtn.hidden = true;
+    closeUsageDetailsPopover();
+    usageBar.hidden = isChatEmpty || !hasContext;
     return;
   }
 
@@ -1120,7 +1165,21 @@ function renderUsageBar() {
   );
 
   applyUsageBadge(usagePillTurn, usageTurnMetrics, 'Last Turn', lastTurn);
-  applyUsageBadge(usagePillTotal, usageTotalMetrics, 'All Chat', totalChat);
+  if (activeBuckets.length > 1) {
+    applyUsageBadge(usagePillTotal, usageTotalMetrics, 'All Chat', totalChat);
+  } else if (usagePillTotal) {
+    usagePillTotal.hidden = true;
+  }
+
+  if (usageDetailsBtn && usageSummaryMetrics) {
+    const { hitRatePercent, cacheState } = resolveCacheState(totalChat.prompt, totalChat.cached);
+    const costLabel = totalChat.hasCost ? ` · ${formatCost(totalChat.cost)}` : '';
+    const tokSummary = `↑${formatCompactTokens(totalChat.prompt)} ↓${formatCompactTokens(totalChat.completion)}`;
+    const hitPrefix = hitRatePercent > 0 ? `${hitRatePercent}% · ` : '';
+    usageDetailsBtn.dataset.cache = cacheState;
+    usageSummaryMetrics.textContent = `${hitPrefix}${tokSummary}${costLabel}`;
+    usageDetailsBtn.hidden = false;
+  }
   usageBar.hidden = false;
 }
 
@@ -1194,6 +1253,12 @@ function resetUsagePill() {
     delete usagePillTotal.dataset.cache;
   }
   if (usageTotalMetrics) usageTotalMetrics.textContent = '';
+  if (usageDetailsBtn) {
+    usageDetailsBtn.hidden = true;
+    delete usageDetailsBtn.dataset.cache;
+  }
+  if (usageSummaryMetrics) usageSummaryMetrics.textContent = '';
+  closeUsageDetailsPopover();
   renderUsageBar();
 }
 
@@ -1327,6 +1392,7 @@ function setCardState(card, state, labelText = null) {
     stateEl.className = `message-state ${conf.cls}`.trim();
     stateEl.textContent = labelText ?? conf.defaultLabel;
   }
+  syncThoughtOnlyCardState(card);
 
   const skeleton = card.querySelector('.message-skeleton');
   if (skeleton) {
@@ -1727,6 +1793,10 @@ async function loadCurrentPreview(previewId) {
       }
       if (downloadModelBtn) downloadModelBtn.disabled = false;
       setScreenshotButtonsDisabled(false);
+      if (feed?.querySelector('.empty-state:not(.empty-state-model)')) {
+        feed.replaceChildren();
+        restoreEmptyState(feed, project);
+      }
       api(`/api/projects/${encodeURIComponent(project)}/preview/meta`)
         .then(meta => {
           if (meta) {
@@ -1800,7 +1870,9 @@ async function loadCurrentState() {
 }
 
 function restoreEmptyState(target = feed, projectName = currentProject) {
-  const emptyTpl = document.querySelector('#chat-empty');
+  const hasModel = Boolean(appConfig.hasCadModel || viewer?.hasModel?.());
+  const emptyTpl = document.querySelector(hasModel ? '#chat-empty-model' : '#chat-empty')
+    || document.querySelector('#chat-empty');
   if (emptyTpl) {
     target.appendChild(emptyTpl.content.cloneNode(true));
   } else {
@@ -1884,7 +1956,12 @@ async function loadHistory(projectName) {
     if (!isAgentActive()) {
       markActivityRecovered();
     }
-    if (!renderedAny) restoreEmptyState(target, projectName);
+    if (!renderedAny) {
+      restoreEmptyState(target, projectName);
+      renderUsageBar();
+    } else {
+      requestAnimationFrame(() => scrollFeedToBottom(true));
+    }
   } catch (error) {
     addMessage(error.message, 'error', { target });
   }
@@ -2625,15 +2702,16 @@ viewer.controls.addEventListener('start', () => {
   });
 });
 
-document.querySelectorAll('[data-mobile-view]').forEach(button => {
+document.querySelectorAll('.mobile-tabs [data-mobile-view]').forEach(button => {
   button.addEventListener('click', () => {
     document.body.dataset.mobileView = button.dataset.mobileView;
-    document.querySelectorAll('[data-mobile-view]').forEach(item => {
+    document.querySelectorAll('.mobile-tabs [data-mobile-view]').forEach(item => {
       item.setAttribute('aria-pressed', String(item === button));
     });
     if (button.dataset.mobileView === 'viewer') {
       document.querySelector('#mobile-preview-badge')?.classList.add('hidden');
       viewer?.resize();
+      requestAnimationFrame(() => viewer?.resize());
     }
   });
 });
@@ -2814,6 +2892,9 @@ async function syncAfterStreamReset() {
 function applyConversationReset(contextSnapshot = null) {
   flushStreamingRender();
   activeRunCard = null;
+  feed?.replaceChildren();
+  clearQuestionArea();
+  restoreEmptyState(feed, currentProject);
   clearActivity({ resetUsage: true });
   if (contextSnapshot) {
     applyContextSnapshot(contextSnapshot);
@@ -2822,9 +2903,6 @@ function applyConversationReset(contextSnapshot = null) {
       .then(snap => applyContextSnapshot(snap))
       .catch(() => {});
   }
-  feed?.replaceChildren();
-  clearQuestionArea();
-  restoreEmptyState(feed, currentProject);
   setThinking(false);
 }
 
@@ -3114,10 +3192,17 @@ function connectStream() {
     },
     settings_updated: data => {
       if (data?.hardware) {
-        if (hwPrinter) hwPrinter.value = data.hardware.printer || '';
-        if (hwFilament) hwFilament.value = data.hardware.filament || 'PLA';
-        if (hwNozzle) hwNozzle.value = data.hardware.nozzle || '0.4mm';
-        if (hwAdditional) hwAdditional.value = data.hardware.additional_info || '';
+        currentHardware = {
+          printer: data.hardware.printer || '',
+          nozzle: data.hardware.nozzle || '',
+          filament: data.hardware.filament || 'PLA',
+          additional_info: data.hardware.additional_info || '',
+        };
+        try { localStorage.setItem(HW_STORAGE_KEY, JSON.stringify(currentHardware)); } catch {}
+        if (hwPrinter) hwPrinter.value = currentHardware.printer;
+        setFilamentSelectValue(currentHardware.filament);
+        if (hwNozzle) hwNozzle.value = currentHardware.nozzle || '0.4mm';
+        if (hwAdditional) hwAdditional.value = currentHardware.additional_info;
         updateHardwarePickerLabel();
       }
     },
@@ -3212,6 +3297,12 @@ document.addEventListener('click', async event => {
       telemetryPopover.hidden = true;
     }
   }
+
+  if (usageDetailsPopover && !usageDetailsPopover.hidden) {
+    if (!usageDetailsPopover.contains(event.target) && !usageDetailsBtn?.contains(event.target)) {
+      closeUsageDetailsPopover();
+    }
+  }
 });
 
 // Centralized Escape Key Dispatcher
@@ -3222,12 +3313,21 @@ window.addEventListener('keydown', (event) => {
       screenshotMenuBtn?.focus();
       return;
     }
+    if (usageDetailsPopover && !usageDetailsPopover.hidden) {
+      closeUsageDetailsPopover();
+      usageDetailsBtn?.focus();
+      return;
+    }
     if (imagePreviewModal && !imagePreviewModal.hidden) {
       closeImageModal();
       return;
     }
     if (hardwareModal && !hardwareModal.hidden) {
       closeHardwareModal();
+      return;
+    }
+    if (isRevisionInspectOpen()) {
+      closeRevisionInspectModal();
       return;
     }
     if (isRevisionsDrawerOpen()) {
@@ -3272,7 +3372,7 @@ function renderProjectCostBadge(spending) {
   const tipParts = [`Project total: ${costText}`];
   if (projectSpendingState.prompt_tokens > 0 || projectSpendingState.completion_tokens > 0) {
     tipParts.push(
-      `↑${formatTokenCount(projectSpendingState.prompt_tokens)} ↓${formatTokenCount(projectSpendingState.completion_tokens)} tokens`
+      `↑${formatCompactTokens(projectSpendingState.prompt_tokens)} ↓${formatCompactTokens(projectSpendingState.completion_tokens)} tokens`
     );
   }
   if (projectSpendingState.calls > 0) {
@@ -3593,10 +3693,23 @@ function updateHardwarePickerLabel() {
   }
 }
 
+function setFilamentSelectValue(value) {
+  if (!hwFilament) return;
+  const filVal = value || 'PLA';
+  const hasOpt = Array.from(hwFilament.options).some(opt => opt.value === filVal);
+  if (!hasOpt && filVal) {
+    const customOpt = document.createElement('option');
+    customOpt.value = filVal;
+    customOpt.textContent = filVal;
+    hwFilament.appendChild(customOpt);
+  }
+  hwFilament.value = filVal;
+}
+
 function openHardwareModal() {
   if (!hardwareModal) return;
   if (hwPrinter) hwPrinter.value = currentHardware.printer;
-  if (hwFilament) hwFilament.value = currentHardware.filament || 'PLA';
+  setFilamentSelectValue(currentHardware.filament);
   if (hwNozzle) hwNozzle.value = currentHardware.nozzle || '0.4mm';
   if (hwAdditional) hwAdditional.value = currentHardware.additional_info || '';
   hardwareModal.hidden = false;
@@ -3636,6 +3749,7 @@ hardwareForm?.addEventListener('submit', async (e) => {
 
 // ── Application Initialization ──
 (async function init() {
+  registerOpenScadHighlight();
   autoResizeMessage();
   initModelAndEffort();
   updateHardwarePickerLabel();

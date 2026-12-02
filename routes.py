@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -622,6 +623,11 @@ def _serialize_available_models(settings: Settings) -> list[dict[str, Any]]:
     return models
 
 
+def _has_cad_model(project_dir: Path) -> bool:
+    """Return True when the project has a generated preview or OpenSCAD source file."""
+    return (project_dir / "preview.stl").is_file() or (project_dir / MODEL_FILENAME).is_file()
+
+
 @projects_bp.get("/project/<name>")
 def project_view(name: str) -> str:
     try:
@@ -631,6 +637,7 @@ def project_view(name: str) -> str:
     settings: Settings = current_app.config["SETTINGS"]
     proj_model_key, proj_effort, has_model = _resolve_project_model_and_effort(project_dir, settings)
     project_spending = SpendingStore.get_project_summary(settings.workspace_root, name)
+    has_cad_model = _has_cad_model(project_dir)
     return render_template(
         "index.html",
         project_name=name,
@@ -642,6 +649,7 @@ def project_view(name: str) -> str:
         reasoning_effort=proj_effort,
         active_model_key=proj_model_key,
         has_project_model=has_model,
+        has_cad_model=has_cad_model,
         available_models=_serialize_available_models(settings),
         project_spending=project_spending,
         user_preferences={
@@ -655,6 +663,107 @@ def project_view(name: str) -> str:
     )
 
 
+def _safe_nonneg_int(value: Any) -> int:
+    try:
+        return max(0, int(value))
+    except (ValueError, TypeError):
+        return 0
+
+
+def _parse_dimensions_mm(metrics: Any) -> list[float] | None:
+    """Extract positive finite ``[x, y, z]`` dimensions in mm from a metrics dict."""
+    if not isinstance(metrics, dict):
+        return None
+    dims = metrics.get("dimensions_mm")
+    vals: list[float] | None = None
+    try:
+        if isinstance(dims, dict):
+            vals = [float(dims[k]) for k in ("x", "y", "z")]
+        elif isinstance(dims, list) and len(dims) == 3:
+            vals = [float(v) for v in dims]
+        elif isinstance(metrics.get("bbox"), dict):
+            bbox = metrics["bbox"]
+            vals = [
+                float(bbox["max_x"]) - float(bbox["min_x"]),
+                float(bbox["max_y"]) - float(bbox["min_y"]),
+                float(bbox["max_z"]) - float(bbox["min_z"]),
+            ]
+    except (KeyError, ValueError, TypeError):
+        return None
+    if vals and all(math.isfinite(v) and v >= 0 for v in vals) and max(vals) > 0:
+        return [round(v, 1) for v in vals]
+    return None
+
+
+def _parse_verification_status(ver: Any) -> str | None:
+    """Normalize verification payload into ``'fail' | 'warn' | 'pass' | None``."""
+    if not isinstance(ver, dict):
+        return None
+    status_str = str(ver.get("status") or "").strip().upper()
+    critical_count = _safe_nonneg_int(ver.get("critical_count"))
+    warning_count = _safe_nonneg_int(ver.get("warning_count"))
+    findings = ver.get("findings") if isinstance(ver.get("findings"), list) else []
+
+    def _finding_level(finding: Any) -> str:
+        if not isinstance(finding, dict):
+            return ""
+        # Canonical schema uses ``category`` (CRITICAL/WARNING/INFO); keep
+        # ``severity`` fallback for legacy payloads.
+        return str(finding.get("category") or finding.get("severity") or "").strip().upper()
+
+    has_critical = critical_count > 0 or any(
+        _finding_level(f) in ("CRITICAL", "ERROR") for f in findings
+    )
+    has_warning = warning_count > 0 or any(
+        _finding_level(f) in ("MAJOR", "WARNING", "WARN") for f in findings
+    )
+    passed = ver.get("passed")
+    if passed is False or status_str in ("FAIL", "FAILED", "ERROR") or has_critical:
+        return "fail"
+    if status_str in ("WARN", "WARNING") or has_warning:
+        return "warn"
+    if passed is True or status_str in ("PASS", "PASSED", "OK"):
+        return "pass"
+    return None
+
+
+def _project_card_preview_summary(project_dir: Path) -> dict[str, Any]:
+    render_path = project_dir / "render.png"
+    has_thumbnail = False
+    thumbnail_version: int | None = None
+    try:
+        if render_path.is_file():
+            st = render_path.stat()
+            if st.st_size > 0:
+                has_thumbnail = True
+                thumbnail_version = st.st_mtime_ns
+    except OSError:
+        pass
+
+    has_model = _has_cad_model(project_dir)
+    dimensions_mm: list[float] | None = None
+    verification_status: str | None = None
+
+    metrics_file = project_dir / ".cad_metrics.json"
+    if metrics_file.is_file():
+        try:
+            raw = json.loads(metrics_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            raw = None
+        if isinstance(raw, dict):
+            metrics = raw.get("metrics") if isinstance(raw.get("metrics"), dict) else raw
+            dimensions_mm = _parse_dimensions_mm(metrics)
+            verification_status = _parse_verification_status(raw.get("verification"))
+
+    return {
+        "has_thumbnail": has_thumbnail,
+        "thumbnail_version": thumbnail_version,
+        "has_model": has_model,
+        "dimensions_mm": dimensions_mm,
+        "verification_status": verification_status,
+    }
+
+
 @projects_bp.get("/api/projects")
 def list_projects():
     settings: Settings = current_app.config["SETTINGS"]
@@ -666,11 +775,13 @@ def list_projects():
             if not item.is_dir() or not PROJECT_NAME_RE.fullmatch(item.name):
                 continue
             metadata = _read_project_metadata(item)
+            summary = _project_card_preview_summary(item)
             projects.append({
                 "name": item.name,
                 "created_at": metadata.get("created_at"),
                 "modified_at": _project_modified_at(item),
                 "is_running": item.name in active_projects,
+                **summary,
             })
     return jsonify({"projects": projects, "active_projects": active_projects})
 
@@ -1324,6 +1435,21 @@ def stream():
 # ---------------------------------------------------------------------------
 # Render / preview / export routes.
 # ---------------------------------------------------------------------------
+
+
+@render_bp.get("/api/projects/<project_name>/thumbnail")
+def project_thumbnail(project_name: str):
+    """Serve the project's latest rendered preview PNG for dashboard cards."""
+    project_dir = _resolve_project_or_404(project_name)
+    if not isinstance(project_dir, Path):
+        return project_dir
+    render_path = project_dir / "render.png"
+    try:
+        if not render_path.is_file() or render_path.stat().st_size == 0:
+            return jsonify({"error": "No thumbnail available."}), 404
+    except OSError:
+        return jsonify({"error": "No thumbnail available."}), 404
+    return send_file(render_path, mimetype="image/png", max_age=60)
 
 
 @render_bp.get("/api/projects/<project_name>/render")
