@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
-
 from agent.images import as_chat_image
+from agent.llm_base import RequestCancelled
 from agent.prompt import TOOL_HINTS
 from agent.reflection import SensesStore
-from agent.review_paths import review_dir
+from agent.review_paths import is_png, review_dir
 from agent.revisions import RevisionIntegrityError
 from agent.tools.bosl2_index import lookup_bosl2_hints
 from agent.tools.file_tool import MatchError
+from agent.tools.process_runner import BuildQueueTimeout
 from cad_verification import OpenScadPreflightError
 
 _LOG = logging.getLogger(__name__)
@@ -332,7 +331,7 @@ def build_view_image_multimodal_content(
         if rel_path.startswith("/") or ".." in Path(rel_path).parts:
             continue
         abs_path = review_root / rel_path
-        if not _is_png(abs_path, expected_sha):
+        if not is_png(abs_path, expected_sha):
             continue
         try:
             parts.append(as_chat_image(abs_path))
@@ -348,33 +347,6 @@ def build_view_image_multimodal_content(
     return {"content": parts, "image_paths": image_paths}
 
 
-def _is_png(path: Path, expected_sha256: str | None = None) -> bool:
-    """Fully decode PNG evidence and verify its manifest hash when available."""
-    try:
-        raw = path.read_bytes()
-        if expected_sha256 and hashlib.sha256(raw).hexdigest() != expected_sha256:
-            return False
-        with Image.open(path, formats=["PNG"]) as image:
-            image.verify()
-            return image.format == "PNG" and image.width > 0 and image.height > 0
-    except (OSError, UnidentifiedImageError, SyntaxError):
-        return False
-
-
-def _view_hash(manifest: dict, view_id: str) -> str | None:
-    """Return ``image_sha256`` for ``view_id`` from a review manifest dict."""
-    entries = manifest.get("views") if isinstance(manifest, dict) else None
-    if not isinstance(entries, list):
-        return None
-    for entry in entries:
-        if isinstance(entry, dict) and entry.get("view_id") == view_id:
-            value = entry.get("image_sha256")
-            if isinstance(value, str) and len(value) == 64:
-                return value
-            return None
-    return None
-
-
 def _classify(
     tool: str,
     error: Exception,
@@ -383,6 +355,10 @@ def _classify(
     bosl2_enabled: bool = True,
 ) -> tuple[str, str, bool, str]:
     lower = message.lower()
+    if isinstance(error, RequestCancelled):
+        return "CANCELLED", "execution", True, ""  # the call itself was not at fault
+    if isinstance(error, BuildQueueTimeout):
+        return "BUILD_QUEUE_TIMEOUT", "queue", True, TOOL_HINTS["BUILD_QUEUE_TIMEOUT"]
     if isinstance(error, json.JSONDecodeError):
         return (
             "INVALID_TOOL_ARGUMENTS",

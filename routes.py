@@ -15,8 +15,8 @@ import queue
 import re
 import shutil
 import tempfile
-import threading
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from difflib import unified_diff
@@ -35,6 +35,7 @@ from flask import (
 )
 
 from agent.balance import fetch_all_provider_balances, fetch_provider_balance
+from agent.build_cache import has_build
 from agent.context_info import (
     get_project_context_snapshot,
     resolve_context_limit,
@@ -54,8 +55,9 @@ from agent.locks import (
     project_model_lock,
 )
 from agent.print_advisor import (
-    THREE_MF_COMMAND_MARKER,
+    build_print_profile,
     format_3mf_command_prompt,
+    typed_command,
 )
 from agent.prompt import UI_EXAMPLE_PROMPTS
 from agent.reflection import (
@@ -71,12 +73,12 @@ from agent.reflection import (
 from agent.review_paths import review_dir
 from agent.revisions import (
     MODEL_FILENAME,
+    Revision,
     RevisionIntegrityError,
     RevisionOrigin,
     RevisionStore,
-    atomic_write_bytes,
-    cached_model_sha256,
-    invalidate_model_digest_cache,
+    compute_model_sha256,
+    read_model_source,
 )
 from agent.settings import (
     REASONING_EFFORTS,
@@ -84,7 +86,6 @@ from agent.settings import (
     canonical_provider,
     with_model_selection,
     with_reasoning_effort,
-    with_user_preferences,
 )
 from agent.spending import SpendingStore
 
@@ -98,8 +99,9 @@ PROJECT_NAME_ERROR = (
     "or starting/ending with a dot or space."
 )
 INFO_EVENT_TYPES = frozenset({"agent_status", "tool_status", "agent_usage", "agent_stopped"})
-HISTORY_EVENT_TYPES = INFO_EVENT_TYPES | {"agent_error"}
+HISTORY_EVENT_TYPES = INFO_EVENT_TYPES | {"agent_error", "llm_fallback"}
 SSE_QUEUE_SIZE = 4096
+_MESSAGE_ID_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
 _MAX_DIFF_LINES = 500
 
 
@@ -152,28 +154,15 @@ def _redact_history_event(event: dict[str, Any]) -> dict[str, Any]:
     role = event.get("role")
     if role == "user":
         content = event.get("content")
-        if isinstance(content, str) and content.startswith(THREE_MF_COMMAND_MARKER):
-            m = re.search(r"### User Requirements & Specific Notes:\s*(.*?)(?:\s*###|\Z)", content, re.DOTALL)
-            notes = m.group(1).strip() if m else ""
-            display_cmd = f"/3mf {notes}".strip() if notes and notes != "Standard production print." else "/3mf"
-            copied = dict(event)
-            copied["content"] = display_cmd
-            return copied
+        if isinstance(content, str):
+            return {**event, "content": typed_command(content)}
         if isinstance(content, list):
-            copied_parts = None
-            for idx, part in enumerate(content):
-                if isinstance(part, dict) and str(part.get("text", "")).startswith(THREE_MF_COMMAND_MARKER):
-                    text = str(part.get("text", ""))
-                    m = re.search(r"### User Requirements & Specific Notes:\s*(.*?)(?:\s*###|\Z)", text, re.DOTALL)
-                    notes = m.group(1).strip() if m else ""
-                    display_cmd = f"/3mf {notes}".strip() if notes and notes != "Standard production print." else "/3mf"
-                    if copied_parts is None:
-                        copied_parts = list(content)
-                    copied_parts[idx] = {**part, "text": display_cmd}
-            if copied_parts is not None:
-                copied = dict(event)
-                copied["content"] = copied_parts
-                return copied
+            return {**event, "content": [
+                {**part, "text": typed_command(part["text"])}
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+                else part
+                for part in content
+            ]}
         return event
     if role != "tool":
         return event
@@ -197,73 +186,6 @@ def _redact_history_event(event: dict[str, Any]) -> dict[str, Any]:
     cleaned = dict(event)
     cleaned["content"] = parts
     return cleaned
-
-
-# ---------------------------------------------------------------------------
-# Idempotency cache: TTL-based with LRU hard-cap fallback.
-# ---------------------------------------------------------------------------
-
-_IDEMPOTENCY_LOCK = threading.Lock()
-# Per-entry lifetime. Beyond this window the next read drops the key so
-# a stale entry cannot accidentally de-dupe a fresh request. The hard
-# cap bounds a burst of equal-timestamp inserts; the previous count-
-# slicing policy dropped 500 in-flight keys during a burst, exposing
-# endpoints to replay attacks.
-_IDEMPOTENCY_CACHE_TTL_SECONDS = 600.0
-_IDEMPOTENCY_CACHE_HARD_CAP = 1000
-
-
-def _idempotency_check(key: str) -> bool:
-    """Return True if the key is in-flight and still fresh.
-
-    Expired entries are dropped on read so the cache stays small
-    without waiting for the next write to find the staleness.
-    """
-    if not key:
-        return False
-    with _IDEMPOTENCY_LOCK:
-        cache = current_app.config.setdefault("IDEMPOTENCY_CACHE", {})
-        timestamp = cache.get(key)
-        if timestamp is None:
-            return False
-        if _idempotency_expired(timestamp):
-            cache.pop(key, None)
-            return False
-        return True
-
-
-def _idempotency_record(key: str) -> None:
-    """Record the key as in-flight; sweep expired entries first.
-
-    If the TTL sweep leaves the cache over :data:`_IDEMPOTENCY_CACHE_HARD_CAP`,
-    drop the oldest entries (by timestamp, not insertion order) until the
-    cap is reached.
-    """
-    if not key:
-        return
-    now = time.monotonic()
-    with _IDEMPOTENCY_LOCK:
-        cache = current_app.config.setdefault("IDEMPOTENCY_CACHE", {})
-        for old_key in [k for k, ts in cache.items() if _idempotency_expired(ts)]:
-            cache.pop(old_key, None)
-        cache[key] = now
-        if len(cache) > _IDEMPOTENCY_CACHE_HARD_CAP:
-            by_age = sorted(cache.items(), key=lambda kv: kv[1])
-            for old_key, _ in by_age[: len(cache) - _IDEMPOTENCY_CACHE_HARD_CAP]:
-                cache.pop(old_key, None)
-
-
-def _idempotency_forget(key: str) -> None:
-    """Drop a key so a retry can be accepted."""
-    if not key:
-        return
-    with _IDEMPOTENCY_LOCK:
-        current_app.config.setdefault("IDEMPOTENCY_CACHE", {}).pop(key, None)
-
-
-def _idempotency_expired(timestamp: float) -> bool:
-    """Return True if ``timestamp`` is older than the TTL window."""
-    return (time.monotonic() - timestamp) > _IDEMPOTENCY_CACHE_TTL_SECONDS
 
 
 # ---------------------------------------------------------------------------
@@ -350,38 +272,6 @@ def _sync_model_selection(model_key_raw: Any, *, persist: bool = True) -> str | 
     return model_key
 
 
-def _sync_user_preferences(
-    *,
-    printer: str | None = None,
-    nozzle: str | None = None,
-    filament: str | None = None,
-    additional_info: str | None = None,
-) -> dict[str, str]:
-    """Sync user hardware preferences with app config and agent runner."""
-    settings: Settings = current_app.config["SETTINGS"]
-    updated = with_user_preferences(
-        settings,
-        printer=printer,
-        nozzle=nozzle,
-        filament=filament,
-        additional_info=additional_info,
-    )
-    current_app.config["SETTINGS"] = updated
-    runner: AgentRunner = current_app.config["AGENT_RUNNER"]
-    runner.set_user_preferences(
-        printer=printer,
-        nozzle=nozzle,
-        filament=filament,
-        additional_info=additional_info,
-    )
-    return {
-        "printer": updated.user_printer,
-        "nozzle": updated.user_nozzle,
-        "filament": updated.user_filament,
-        "additional_info": updated.user_additional_info,
-    }
-
-
 def _run_preflight(settings: Settings) -> dict[str, Any]:
     from agent.sandbox import _BWRAP, seccomp_filter_fd
 
@@ -451,7 +341,6 @@ def _cleanup_project_resources(project_name: str, project_dir: Path) -> None:
     ConversationStore.invalidate(project_dir)
     invalidate_project_history_lock(project_dir)
     invalidate_project_model_lock(project_dir)
-    invalidate_model_digest_cache(project_dir)
     current_app.config["PROJECT_LOCKS_REGISTRY"].invalidate(project_name)
 
 
@@ -489,6 +378,13 @@ def _review_for_model(project_dir: Path, model_sha256: str) -> Path | None:
     if not review_path.is_dir():
         return None
     return review_path
+
+
+def _active_revision(store: RevisionStore) -> Revision | None:
+    """Return the head revision, or None while the user has deleted model.scad."""
+    if not (store.project_dir / MODEL_FILENAME).is_file():
+        return None
+    return store.head()
 
 
 def _revision_summary(
@@ -550,30 +446,6 @@ def spending_page() -> str:
 @projects_bp.get("/api/preflight")
 def preflight():
     return jsonify(_run_preflight(current_app.config["SETTINGS"]))
-
-
-@projects_bp.get("/api/settings/hardware")
-def get_hardware_settings():
-    settings: Settings = current_app.config["SETTINGS"]
-    return jsonify({
-        "printer": settings.user_printer,
-        "nozzle": settings.user_nozzle,
-        "filament": settings.user_filament,
-        "additional_info": settings.user_additional_info,
-    })
-
-
-@projects_bp.post("/api/settings/hardware")
-def update_hardware_settings():
-    payload = request.get_json(silent=True) or {}
-    updated = _sync_user_preferences(
-        printer=payload.get("printer"),
-        nozzle=payload.get("nozzle"),
-        filament=payload.get("filament"),
-        additional_info=payload.get("additional_info"),
-    )
-    current_app.config["EVENT_BUS"].publish("settings_updated", {"hardware": updated}, transient=True)
-    return jsonify(updated)
 
 
 def _resolve_project_model_and_effort(project_dir: Path, settings: Settings) -> tuple[str, str, bool]:
@@ -652,12 +524,6 @@ def project_view(name: str) -> str:
         has_cad_model=has_cad_model,
         available_models=_serialize_available_models(settings),
         project_spending=project_spending,
-        user_preferences={
-            "printer": settings.user_printer,
-            "nozzle": settings.user_nozzle,
-            "filament": settings.user_filament,
-            "additional_info": settings.user_additional_info,
-        },
         cache_bust=int(time.time()),
         example_prompts=UI_EXAMPLE_PROMPTS,
     )
@@ -941,43 +807,35 @@ def chat():
     payload = payload or {}
     project_name = str(payload.get("project", "")).strip()
     message = str(payload.get("message", "")).strip()
-    idempotency_key = str(payload.get("idempotency_key", "")).strip()
+    message_id = str(payload.get("message_id", "")).strip() or uuid.uuid4().hex
     if not message:
         return jsonify({"error": "Message is required."}), 400
+    if not _MESSAGE_ID_RE.fullmatch(message_id):
+        return jsonify({"error": "Invalid message ID."}), 400
     try:
         model_key = _sync_model_selection(payload.get("model_key"), persist=False)
         effort = _sync_reasoning_effort(payload.get("reasoning_effort"), persist=False)
     except ValueError as err:
         return jsonify({"error": str(err)}), 400
     runner: AgentRunner = current_app.config["AGENT_RUNNER"]
-    if runner.waiting_question(project_name):
-        return jsonify({"error": "Answer the pending question before sending another message."}), 409
-    scoped_idem_key = f"{project_name}:{idempotency_key}" if idempotency_key else ""
-    if scoped_idem_key and _idempotency_check(scoped_idem_key):
-        if runner.is_running(project_name):
-            return jsonify(
-                {
-                    "accepted": True,
-                    "duplicate": True,
-                    "error": "Your message is already being processed.",
-                }
-            ), 202
-        _idempotency_forget(scoped_idem_key)
-    if runner.is_running(project_name):
-        return jsonify({"error": f"An agent task is already running in project '{project_name}'."}), 409
-    if runner.at_capacity():
-        return jsonify({"error": "The server has reached maximum concurrent agent capacity. Please try again shortly."}), 429
     with _project_lock(project_name):
         project_dir = _resolve_project_or_404(project_name)
         if not isinstance(project_dir, Path):
             return project_dir
+        # A resend of a message that already arrived is acknowledged, not run again.
+        # This comes first: its run may still be active or waiting for an answer.
+        if (
+            runner.active_message_id(project_name) == message_id
+            or ConversationStore.has_user_message(project_dir, message_id)
+        ):
+            return jsonify({"accepted": True, "duplicate": True, "message_id": message_id}), 202
+        if runner.waiting_question(project_name):
+            return jsonify({"error": "Answer the pending question before sending another message."}), 409
+        if runner.is_running(project_name):
+            return jsonify({"error": f"An agent task is already running in project '{project_name}'."}), 409
+        if runner.at_capacity():
+            return jsonify({"error": "The server has reached maximum concurrent agent capacity. Please try again shortly."}), 429
         _persist_project_selection(project_dir, model_key=model_key, effort=effort)
-        try:
-            image_paths = store_images(request.files.getlist("attachments"), project_dir)
-        except FileNotFoundError as error:
-            return jsonify({"error": str(error)}), 404
-        except (ValueError, OSError) as error:
-            return jsonify({"error": str(error)}), 400
         typed_message = message
         if message.lower() == "/3mf" or message.lower().startswith("/3mf "):
             try:
@@ -988,10 +846,16 @@ def chat():
                 )
             except (FileNotFoundError, ValueError, OSError) as error:
                 return jsonify({"error": str(error)}), 400
+        try:
+            image_paths = store_images(request.files.getlist("attachments"), project_dir)
+        except FileNotFoundError as error:
+            return jsonify({"error": str(error)}), 404
+        except (ValueError, OSError) as error:
+            return jsonify({"error": str(error)}), 400
         attachments = [path.relative_to(project_dir).as_posix() for path in image_paths]
         # Mirror the turn before the run starts so other tabs render it ahead
         # of the run's ``agent_status: started``.
-        _publish_user_message(project_name, payload, typed_message)
+        _publish_user_message(project_name, payload, typed_message, message_id=message_id)
         # ``AgentRunner.start`` takes transactional ownership of the
         # uploaded inputs by moving them into a run-scoped directory under
         # its own lock. Cleanup happens in ``_run``'s ``finally`` block,
@@ -1004,12 +868,12 @@ def chat():
             image_paths,
             reasoning_effort=effort,
             model_key=model_key,
+            message_id=message_id,
+            sender=str(payload.get("client_id", "")).strip(),
         )
     if not started:
         _publish_start_failure(project_name, "Unable to start the agent task.")
         return jsonify({"error": "Unable to start the agent task."}), 409
-    if scoped_idem_key:
-        _idempotency_record(scoped_idem_key)
     return jsonify({"accepted": True, "attachments": attachments}), 202
 
 
@@ -1054,54 +918,51 @@ def chat_retry():
         return jsonify({"error": f"An agent task is already running in project '{project_name}'."}), 409
     if runner.at_capacity():
         return jsonify({"error": "The server has reached maximum concurrent agent capacity. Please try again shortly."}), 429
-    user_index = -1
+    message_id = str(payload.get("message_id", "")).strip()
+    user_index = None
     raw_user_index = payload.get("user_index")
     if raw_user_index is not None:
         try:
             user_index = int(raw_user_index)
         except (ValueError, TypeError):
-            user_index = -1
+            user_index = -1  # matches nothing rather than guessing a turn
     with _project_lock(project_name):
         project_dir = _resolve_project_or_404(project_name)
         if not isinstance(project_dir, Path):
             return project_dir
         _persist_project_selection(project_dir, model_key=model_key, effort=effort)
         SpendingStore.ensure_backfilled(current_app.config["SETTINGS"].workspace_root)
-        pre_rewind = ConversationStore.load(project_dir)
-        last_user_turn = ConversationStore.rewind_to_user_message(
-            project_dir, user_index=user_index
-        )
-        if not last_user_turn:
-            return jsonify({"error": "No previous user message found to retry."}), 400
-        post_rewind = ConversationStore.load(project_dir)
-        if AgentRunner.history_has_model_mutation(pre_rewind[len(post_rewind):]):
-            AgentRunner.invalidate_last_model_sha(project_dir)
-        context_snapshot = get_project_context_snapshot(
-            project_dir,
-            current_app.config["SETTINGS"],
-            model_key=model_key,
-            allow_network=False,
-        )
-        prompt_text = ""
-        user_content = last_user_turn.get("content")
-        if isinstance(user_content, str):
-            prompt_text = user_content
-        elif isinstance(user_content, list):
-            parts = []
-            for part in user_content:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    parts.append(str(part.get("text", "")))
-            prompt_text = "\n".join(parts)
-        # Other tabs resync their (now rewound) history on ``is_retry``.
-        _publish_user_message(project_name, payload, prompt_text, is_retry=True)
-        started = runner.start_retry(
-            project_name,
-            message=prompt_text,
-            reasoning_effort=effort,
-            model_key=model_key,
-        )
+        context_snapshot: dict[str, Any] = {}
+
+        def mirror_rewound_turn(turn: dict[str, Any]) -> None:
+            context_snapshot.update(get_project_context_snapshot(
+                project_dir,
+                current_app.config["SETTINGS"],
+                model_key=model_key,
+                allow_network=False,
+            ))
+            # Other tabs resync their (now rewound) history on ``is_retry``.
+            _publish_user_message(
+                project_name,
+                payload,
+                ConversationStore.message_text(turn),
+                is_retry=True,
+                message_id=turn.get("id"),
+            )
+
+        try:
+            started = runner.start_retry(
+                project_name,
+                message_id=message_id,
+                user_index=user_index,
+                on_rewound=mirror_rewound_turn,
+                reasoning_effort=effort,
+                model_key=model_key,
+                sender=str(payload.get("client_id", "")).strip(),
+            )
+        except LookupError as error:
+            return jsonify({"error": str(error)}), 404
     if not started:
-        _publish_start_failure(project_name, "Unable to start retry task.")
         return jsonify({"error": "Unable to start retry task."}), 409
     return jsonify({"accepted": True, "context": context_snapshot}), 202
 
@@ -1304,19 +1165,20 @@ def answer_question():
         if not isinstance(project_dir, Path):
             return project_dir
         _persist_project_selection(project_dir, model_key=model_key, effort=effort)
-        formatted = runner.answer(
+        accepted = runner.answer(
             project_name,
             raw_answer,
             model_key=model_key,
             reasoning_effort=effort,
+            # The turn as persisted and replayed by History, not the raw JSON payload.
+            on_stored=lambda text, message_id: _publish_user_message(
+                project_name, payload, text, is_answer=True, message_id=message_id
+            ),
         )
-    if formatted is None:
+    if not accepted:
         if runner.waiting_question(project_name):
             return jsonify({"error": "The answer does not match the requested input type or options."}), 400
         return jsonify({"error": "No question is awaiting an answer for this project."}), 409
-    # Mirror the formatted turn (as persisted and replayed by History),
-    # not the raw JSON payload.
-    _publish_user_message(project_name, payload, formatted, is_answer=True)
     return jsonify({"accepted": True}), 202
 
 
@@ -1467,7 +1329,7 @@ def project_render(project_name: str):
         )
         manifest = build["review_manifest"]
         expected_sha = manifest["single_render"]["image_sha256"]
-        current_model_sha = cached_model_sha256(project_dir)
+        current_model_sha = compute_model_sha256(project_dir)
     except (OSError, KeyError, TypeError, json.JSONDecodeError):
         return jsonify({"error": "No render exists for the current model."}), 404
     if (
@@ -1498,10 +1360,15 @@ def preview_meta(project_name: str):
     if not isinstance(project_dir, Path):
         return project_dir
     preview_path = project_dir / "preview.stl"
-    if not preview_path.is_file() or preview_path.stat().st_size == 0:
+    # A preview without model.scad would show a model that was deleted.
+    if (
+        not (project_dir / MODEL_FILENAME).is_file()
+        or not preview_path.is_file()
+        or preview_path.stat().st_size == 0
+    ):
         return jsonify({"available": False, "displayable": False})
     stat = preview_path.stat()
-    model_sha256 = cached_model_sha256(project_dir)
+    model_sha256 = compute_model_sha256(project_dir)
     # The ``review_status`` field is a backward-compatible stub. The
     # dedicated ``cad_review`` tool was removed from the model-facing
     # schema, so no structured verdict (``result.json``) is ever produced
@@ -1549,6 +1416,7 @@ def export_model(project_name: str):
     if not isinstance(project_dir, Path):
         return project_dir
 
+    settings: Settings = current_app.config["SETTINGS"]
     print_profile: dict[str, Any] | None = None
     with _project_lock(project_name):
         if not project_dir.is_dir():
@@ -1564,12 +1432,19 @@ def export_model(project_name: str):
                 return jsonify({"error": "Corrupted 3MF print profile. Run /3mf to regenerate."}), 409
             if not isinstance(profile_data, dict) or not isinstance(profile_data.get("profile"), dict):
                 return jsonify({"error": "Corrupted 3MF print profile. Run /3mf to regenerate."}), 409
-            current_sha = cached_model_sha256(project_dir)
+            current_sha = compute_model_sha256(project_dir)
             if not current_sha:
                 return jsonify({"error": "No model source file found."}), 404
             if profile_data.get("model_sha256") != current_sha:
                 return jsonify({"error": "The model has changed since the last 3MF profile was generated. Run /3mf to update settings."}), 409
-            print_profile = profile_data.get("profile")
+            print_profile = build_print_profile(
+                profile_data["profile"],
+                printer=settings.user_printer,
+                nozzle=settings.user_nozzle,
+                filament=settings.user_filament,
+            )
+            if print_profile is None:
+                return jsonify({"error": "Corrupted 3MF print profile. Run /3mf to regenerate."}), 409
 
         try:
             exported_path = export_project_model(project_dir, fmt, print_profile=print_profile)
@@ -1609,7 +1484,7 @@ def review_manifest(project_name: str):
     model_path = project_dir / MODEL_FILENAME
     if not model_path.is_file():
         return jsonify({"error": f"{MODEL_FILENAME} is missing."}), 404
-    model_sha = cached_model_sha256(project_dir)
+    model_sha = compute_model_sha256(project_dir)
     latest = _review_for_model(project_dir, model_sha)
     if latest is None:
         return jsonify({"error": "No review has been generated yet."}), 404
@@ -1633,7 +1508,7 @@ def review_sheet(project_name: str):
     model_path = project_dir / MODEL_FILENAME
     if not model_path.is_file():
         return jsonify({"error": f"{MODEL_FILENAME} is missing."}), 404
-    model_sha = cached_model_sha256(project_dir)
+    model_sha = compute_model_sha256(project_dir)
     latest = _review_for_model(project_dir, model_sha)
     if latest is None:
         return jsonify({"error": "No review has been generated yet."}), 404
@@ -1655,7 +1530,7 @@ def review_view(project_name: str, view_id: str):
     model_path = project_dir / MODEL_FILENAME
     if not model_path.is_file():
         return jsonify({"error": f"{MODEL_FILENAME} is missing."}), 404
-    model_sha = cached_model_sha256(project_dir)
+    model_sha = compute_model_sha256(project_dir)
     latest = _review_for_model(project_dir, model_sha)
     if latest is None:
         return jsonify({"error": "No review has been generated yet."}), 404
@@ -1692,7 +1567,7 @@ def list_revisions(project_name: str):
             except RevisionIntegrityError as error:
                 return jsonify({"error": str(error)}), 422
         try:
-            active = store.head()
+            active = _active_revision(store)
             lkg = store.last_known_good()
             revisions = store.list(limit=limit, before=before)
         except ValueError as error:
@@ -1732,7 +1607,7 @@ def revision_detail(project_name: str, revision_id: str):
             revision = store.get(revision_id)
         except (ValueError, RevisionIntegrityError) as error:
             return jsonify({"error": str(error)}), 404
-        active = store.head()
+        active = _active_revision(store)
         lkg = store.last_known_good()
         summary = _revision_summary(
             store,
@@ -1831,117 +1706,15 @@ def restore_revision(project_name: str, revision_id: str):
         bus = current_app.config["EVENT_BUS"]
         bus.publish("revision_updated", {"project": project_name})
 
-        # Fast path: Check for pre-built artifacts in cache (<15ms)
-        from agent.tools.cad_tool import CadTool, RenderMode, _toolchain_id
-        from cad_verification import CadVerifier, verification_passed
+        from agent.tools.cad_tool import CadTool, RenderMode
+        from cad_verification import verification_passed
 
-        cache_dir = project_dir / ".cad-agent" / "cache" / revision.model_sha256
-        cached_preview = cache_dir / "preview.stl"
-        cached_render = cache_dir / "render.png"
-        cached_metrics = cache_dir / ".cad_metrics.json"
-
-        fast_cache_valid = False
-        loaded: dict[str, Any] = {}
-        metrics: dict[str, Any] = {}
-        if (
-            cached_preview.is_file()
-            and cached_preview.stat().st_size > 0
-            and cached_metrics.is_file()
-            and cached_metrics.stat().st_size > 0
-        ):
-            try:
-                loaded_raw = json.loads(cached_metrics.read_text(encoding="utf-8"))
-                loaded_m = loaded_raw.get("metrics") if isinstance(loaded_raw, dict) else None
-                expected_prev_sha = loaded_raw.get("preview_sha256") if isinstance(loaded_raw, dict) else None
-                if (
-                    isinstance(loaded_raw, dict)
-                    and loaded_raw.get("model_sha256") == revision.model_sha256
-                    and loaded_raw.get("toolchain_id") == _toolchain_id()
-                    and isinstance(expected_prev_sha, str)
-                    and len(expected_prev_sha) == 64
-                    and isinstance(loaded_m, dict)
-                    and "dimensions_mm" in loaded_m
-                    and "volume_mm3" in loaded_m
-                    and "boundary_edges" in loaded_m
-                    and "components" in loaded_m
-                    and isinstance(loaded_m.get("compiler_warnings"), list)
-                ):
-                    actual_prev_sha = hashlib.sha256(cached_preview.read_bytes()).hexdigest()
-                    if actual_prev_sha == expected_prev_sha:
-                        fast_cache_valid = True
-                        loaded = loaded_raw
-                        metrics = loaded_m
-            except (OSError, json.JSONDecodeError):
-                fast_cache_valid = False
-
-        if fast_cache_valid:
-            shutil.copy2(cached_preview, project_dir / "preview.stl")
-            if cached_render.is_file() and cached_render.stat().st_size > 0:
-                shutil.copy2(cached_render, project_dir / "render.png")
-            else:
-                (project_dir / "render.png").unlink(missing_ok=True)
-
-            verifier = CadVerifier(
-                project_dir,
-                bus.publish,
-                user_printer=settings.user_printer,
-                user_nozzle=settings.user_nozzle,
-                user_filament=settings.user_filament,
-                bosl2_enabled=settings.openscad_bosl2_enabled,
-            )
-            verification = verifier.verify(
-                precomputed_metrics=metrics,
-                model_code=store.source(revision.id),
-            )
-            loaded["verification"] = verification
-            encoded_doc = json.dumps(loaded).encode("utf-8")
-            for m_path in (project_dir / ".cad_metrics.json", cached_metrics):
-                try:
-                    atomic_write_bytes(m_path, encoded_doc)
-                except OSError:
-                    pass
-
-            if not verification_passed(verification):
-                build_status = "failed"
-                store.record_build_failure(
-                    revision.id,
-                    (verification.get("summary") if isinstance(verification, dict) else None)
-                    or "CAD verification failed with critical defects.",
-                )
-            else:
-                build_status = "succeeded"
-                store.record_build_success(
-                    revision.id,
-                    metrics,
-                    project_dir / "preview.stl",
-                )
-            preview_id = runner._register_preview(project_name, project_dir)
-            bus.publish("preview_updated", {
-                "project": project_name,
-                "preview_id": preview_id,
-            })
+        if not has_build(project_dir, revision.model_sha256):
             bus.publish("agent_status", {
                 "project": project_name,
-                "status": "idle",
-                "message": "Restored model is ready.",
+                "status": "restoring",
+                "message": f"Restoring revision {revision.id[:8]} and rebuilding…",
             })
-            return jsonify({
-                "ok": True,
-                "restored": True,
-                "revision_id": revision.id,
-                "build_status": build_status,
-                "metrics": metrics,
-                "verification": verification,
-                "preview_id": preview_id,
-                "cached": True,
-            })
-
-        # Cache miss: compile via CadTool and cache the result
-        bus.publish("agent_status", {
-            "project": project_name,
-            "status": "restoring",
-            "message": f"Restoring revision {revision.id[:8]} and rebuilding…",
-        })
 
         cad = CadTool(
             project_dir,
@@ -1956,8 +1729,14 @@ def restore_revision(project_name: str, revision_id: str):
             build = cad.build(mode=RenderMode.NONE)
             metrics = build.get("metrics") or {}
             verification = build.get("verification") or {}
-            (project_dir / "render.png").unlink(missing_ok=True)
-        except (RuntimeError, ValueError, TypeError) as error:
+            # A stored build brings its picture back for the project card.
+            cached_render = project_dir / ".cad-agent" / "cache" / revision.model_sha256 / "render.png"
+            if build.get("cached") and cached_render.is_file():
+                shutil.copy2(cached_render, project_dir / "render.png")
+            else:
+                (project_dir / "render.png").unlink(missing_ok=True)
+            preview_id = runner._register_preview(project_name, project_dir)
+        except (RuntimeError, ValueError, TypeError, OSError) as error:
             bus.publish("agent_error", {
                 "project": project_name,
                 "message": f"Restore succeeded but CAD rebuild failed: {error}",
@@ -1976,7 +1755,6 @@ def restore_revision(project_name: str, revision_id: str):
             }), 207
 
         build_status = "succeeded" if verification_passed(verification) else "failed"
-        preview_id = runner._register_preview(project_name, project_dir)
         bus.publish("preview_updated", {
             "project": project_name,
             "preview_id": preview_id,
@@ -1994,6 +1772,7 @@ def restore_revision(project_name: str, revision_id: str):
             "metrics": metrics,
             "verification": verification,
             "preview_id": preview_id,
+            "cached": bool(build.get("cached")),
         })
 
 
@@ -2045,7 +1824,8 @@ def build_project(project_name: str):
             metrics = build.get("metrics") or {}
             verification = build.get("verification") or {}
             (project_dir / "render.png").unlink(missing_ok=True)
-        except (RuntimeError, ValueError, TypeError) as error:
+            preview_id = runner._register_preview(project_name, project_dir)
+        except (RuntimeError, ValueError, TypeError, OSError) as error:
             return jsonify({
                 "ok": False,
                 "build_status": "failed",
@@ -2053,7 +1833,6 @@ def build_project(project_name: str):
             }), 422
 
         build_status = "succeeded" if verification_passed(verification) else "failed"
-        preview_id = runner._register_preview(project_name, project_dir)
         bus.publish("preview_updated", {
             "project": project_name,
             "preview_id": preview_id,
@@ -2078,9 +1857,9 @@ def get_project_code(project_name: str):
         code = ""
         if model_path.is_file():
             try:
-                code = model_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                code = ""
+                code = read_model_source(project_dir)
+            except (RevisionIntegrityError, OSError) as error:
+                return jsonify({"error": str(error)}), 422
         return jsonify({
             "ok": True,
             "code": code,

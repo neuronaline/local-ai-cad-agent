@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -15,14 +16,22 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from agent.build_cache import open_build, prune_builds
 from agent.io import atomic_write_bytes
 from agent.llm_base import RequestCancelled
+from agent.locks import project_model_lock
 from agent.review_paths import review_dir
-from agent.revisions import MODEL_FILENAME, RevisionIntegrityError, RevisionStore
+from agent.revisions import (
+    MODEL_FILENAME,
+    RevisionIntegrityError,
+    RevisionStore,
+    read_model_source,
+)
 from agent.sandbox import OPENSCAD_LIBRARY_DIR
 from agent.sandbox import command as sandbox_command
 from agent.tools.process_runner import (
     MAX_SANDBOX_TIMEOUT_SECONDS,
+    OPENSCAD_TIMEOUT_SECONDS,
     ProcessSlot,
     acquire_build_slot,
     run_sandbox_subprocess,
@@ -31,6 +40,8 @@ from agent.tools.process_runner import (
 from agent.tools.review_promotion import atomic_swap_directory
 from agent.tools.tool_events import publish_tool_phase
 from cad_verification import CadVerifier, OpenScadPreflight, verification_passed
+
+_LOG = logging.getLogger(__name__)
 
 # Sandbox-side script files. The host copies these into the bubblewrap
 # workspace so the runner can ``import renderer`` instead of relying on a
@@ -251,6 +262,7 @@ class CadTool:
             "resolution": int(resolution or 512),
             "enable_manifold": _supports_manifold(),
             "toolchain_id": _toolchain_id(),
+            "openscad_timeout_seconds": OPENSCAD_TIMEOUT_SECONDS,
         }
         if compiler_warnings is not None:
             payload["compiler_warnings"] = compiler_warnings
@@ -268,12 +280,17 @@ class CadTool:
         model_path = self.project_dir / MODEL_FILENAME
         if not model_path.exists():
             raise ValueError(f"{MODEL_FILENAME} does not exist yet.")
-        model_code = model_path.read_text(encoding="utf-8")
+        model_code = read_model_source(self.project_dir)
         model_code = model_code.replace("\r\n", "\n").replace("\r", "\n")
         OpenScadPreflight.check(model_code)
 
         model_sha = hashlib.sha256(model_code.encode("utf-8")).hexdigest()
         toolchain = _toolchain_id()
+        try:
+            with project_model_lock(self.project_dir):
+                open_build(self.project_dir, model_sha)
+        except OSError as error:
+            _LOG.warning("Could not open the stored build %s: %s", model_sha[:8], error)
         cache_dir = self.project_dir / ".cad-agent" / "cache" / model_sha
         cached_stl = cache_dir / "preview.stl"
         cached_metrics_path = cache_dir / ".cad_metrics.json"
@@ -452,7 +469,10 @@ class CadTool:
                         timeout_message=(
                             f"CAD operation timed out after {MAX_SANDBOX_TIMEOUT_SECONDS} seconds."
                         ),
+                        stop_event=self._stop_event,
                     )
+                except RequestCancelled:
+                    raise  # not a failed build
                 except RuntimeError as error:
                     detail = f"CAD subprocess failed: {error}"
                     self._record_build_failure(detail)
@@ -602,6 +622,23 @@ class CadTool:
             )
         except (OSError, RevisionIntegrityError):
             pass  # Best-effort; don't block CAD results on revision issues.
+
+    def _prune_builds(self, model_sha256: str) -> None:
+        """Bound the stored build results. A failure here never fails the build."""
+        try:
+            with project_model_lock(self.project_dir):
+                kept = (self._revisions.head(), self._revisions.last_known_good())
+                prune_builds(
+                    self.project_dir,
+                    protected={model_sha256, *(r.model_sha256 for r in kept if r)},
+                    referenced=self._revisions.referenced_digests(),
+                )
+        except Exception as error:  # noqa: BLE001 - housekeeping only
+            _LOG.warning("Could not prune old builds of %s: %s", self.project_dir.name, error)
+
+    def _raise_if_stopped(self) -> None:
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise RequestCancelled("CAD build cancelled.")
 
     def _record_build_failure(self, error: str) -> None:
         """Record a failed build against the active revision."""
@@ -975,8 +1012,7 @@ class CadTool:
             if review_path:
                 result["review"] = review_path
 
-        if self._stop_event is not None and self._stop_event.is_set():
-            raise RequestCancelled("CAD build cancelled.")
+        self._raise_if_stopped()
 
         # Run deterministic verification directly on compiled model and preview mesh
         verifier = CadVerifier(
@@ -1029,6 +1065,8 @@ class CadTool:
             result.get("review"),
             verification,
         )
+        if model_sha:
+            self._prune_builds(model_sha)
         return result
 
     def stop(self) -> None:

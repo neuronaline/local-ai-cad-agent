@@ -19,8 +19,13 @@ from typing import Any
 
 from agent.activity_log import ActivityLogger
 from agent.io import atomic_write_json
-from agent.llm_base import attach_thought_signature, get_thought_signature
+from agent.llm_base import (
+    RequestCancelled,
+    attach_thought_signature,
+    get_thought_signature,
+)
 from agent.revisions import MODEL_FILENAME
+from agent.sandbox import SandboxUnavailableError
 from agent.tool_results import (
     build_view_image_multimodal_content,
     compact_for_context,
@@ -553,8 +558,16 @@ def process_tool_call(
         name = "unknown_tool"
     preview_id = prev_preview_id
     waiting = False
-    build_succeeded = False
-    arguments: dict = {}
+    tool_settings = getattr(tools, "settings", None)
+    tool_event: dict[str, object] = {
+        "project": project,
+        "call_id": call_id,
+        "tool": name,
+        "arguments": {},
+    }
+    if run_id:
+        tool_event["run_id"] = run_id
+    status = "completed"
     tool_start_time = time.perf_counter()
     try:
         argument_text = (
@@ -563,14 +576,7 @@ def process_tool_call(
         arguments = _parse_tool_arguments(
             argument_text if isinstance(argument_text, str) else ""
         )
-        tool_event: dict[str, object] = {
-            "project": project,
-            "call_id": call_id,
-            "tool": name,
-            "arguments": arguments,
-        }
-        if run_id:
-            tool_event["run_id"] = run_id
+        tool_event["arguments"] = arguments
         publish("tool_status", {**tool_event, "status": "running"})
         if activity_logger is not None:
             activity_logger.log(
@@ -583,10 +589,7 @@ def process_tool_call(
                 },
                 run_id=run_id,
             )
-        if is_cad_build(name):
-            preview_id = None
         raw_result, waiting = dispatch(tools, project, name, arguments, call_id)
-        duration_ms = round((time.perf_counter() - tool_start_time) * 1000, 2)
         result = tool_success(name, raw_result)
         if is_model_mutation(name):
             preview_id = None
@@ -596,33 +599,20 @@ def process_tool_call(
         if is_cad_build(name):
             preview_id = register_preview(project, project_dir)
             cad_error = None
-            build_succeeded = True
+            verif = raw_result.get("verification") if isinstance(raw_result, dict) else None
+            cad_fix_required = not verification_passed(verif)
             publish(
                 "preview_updated",
                 {"project": project, "preview_id": preview_id},
             )
-        publish(
-            "tool_status",
-            {**tool_event, "status": "completed", "result": result},
-        )
-        if activity_logger is not None:
-            call_result_payload = {
-                "project": project,
-                "call_id": call_id,
-                "tool": name,
-                "result": result,
-                "duration_ms": duration_ms,
-            }
-            if preview_id:
-                call_result_payload["preview_id"] = preview_id
-            activity_logger.log(
-                "tool_call_result",
-                call_result_payload,
-                run_id=run_id,
-            )
+    except RequestCancelled:
+        # Stop is not a failed build: error state and preview stay as they were.
+        status = "stopped"
+        result = tool_failure(name, RequestCancelled("Stopped by the user."))
+    except SandboxUnavailableError:
+        raise  # The model cannot repair the host: end the run and tell the user.
     except Exception as error:  # noqa: BLE001 - Tool errors are useful LLM context.
-        duration_ms = round((time.perf_counter() - tool_start_time) * 1000, 2)
-        tool_settings = getattr(tools, "settings", None)
+        status = "error"
         failure_kwargs: dict[str, Any] = {}
         if is_cad_build(name):
             model_code = ""
@@ -644,36 +634,23 @@ def process_tool_call(
             debug_log(project_dir, call_id, name, error, result)
         if is_cad_build(name):
             cad_error = str(error)
+        if is_cad_build(name) or is_model_mutation(name):
             cad_fix_required = True
             preview_id = None
-        elif is_model_mutation(name):
-            cad_fix_required = True
-            preview_id = None
-        err_event: dict[str, object] = {
+    publish("tool_status", {**tool_event, "status": status, "result": result})
+    if activity_logger is not None:
+        call_result_payload = {
             "project": project,
             "call_id": call_id,
             "tool": name,
-            "arguments": arguments,
-            "status": "error",
             "result": result,
+            "duration_ms": round((time.perf_counter() - tool_start_time) * 1000, 2),
         }
-        if run_id:
-            err_event["run_id"] = run_id
-        publish("tool_status", err_event)
-        if activity_logger is not None:
-            activity_logger.log(
-                "tool_call_result",
-                {
-                    "project": project,
-                    "call_id": call_id,
-                    "tool": name,
-                    "result": result,
-                    "error": True,
-                    "duration_ms": duration_ms,
-                },
-                run_id=run_id,
-            )
-    tool_settings = getattr(tools, "settings", None)
+        if status == "error":
+            call_result_payload["error"] = True
+        elif status == "completed" and preview_id:
+            call_result_payload["preview_id"] = preview_id
+        activity_logger.log("tool_call_result", call_result_payload, run_id=run_id)
     context_result = compact_for_context(
         name,
         result,
@@ -684,9 +661,6 @@ def process_tool_call(
     multimodal = _build_multimodal_for(name, result, project_dir, context_result)
     if multimodal is not None:
         context_content = multimodal["content"]
-    if is_cad_build(name) and build_succeeded:
-        verif = raw_result.get("verification") if isinstance(raw_result, dict) else None
-        cad_fix_required = not verification_passed(verif)
     tool_message = {"role": "tool", "tool_call_id": call_id, "content": context_content}
     messages.append(tool_message)
     append_message(project_dir, tool_message)
@@ -708,7 +682,7 @@ def cancel_remaining_tool_calls(
         if cid and cid not in processed_call_ids:
             tool_name = tc.get("function", {}).get("name", "unknown_tool")
             cancelled = tool_failure(
-                tool_name, RuntimeError(reason or "Tool call cancelled (question or stop).")
+                tool_name, RequestCancelled(reason or "Tool call cancelled (question or stop).")
             )
             entry = {"role": "tool", "tool_call_id": cid, "content": cancelled}
             messages.append(entry)

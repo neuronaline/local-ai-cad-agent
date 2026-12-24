@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from agent.llm_base import ChatCompletionsClient, post_with_cancel
+from agent.llm_base import ChatCompletionsClient
 from agent.prompt import get_prompt_cache_key
 from agent.settings import Settings
 
@@ -18,6 +18,8 @@ API_KEY_ENV = "OPENAI_API_KEY"
 
 
 class OpenAIClient(ChatCompletionsClient):
+    _provider = "openai"
+
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings, provider_label="OpenAI")
 
@@ -65,14 +67,9 @@ class OpenAIClient(ChatCompletionsClient):
             payload["tools"] = tools
         if self.settings.llm_max_completion_tokens:
             payload["max_completion_tokens"] = self.settings.llm_max_completion_tokens
+        # Sent as configured: leaving out "none" would select the model's own default.
         if self.settings.openai_reasoning_effort:
-            effort = self.settings.openai_reasoning_effort
-            if effort == "minimal":
-                effort = "low"
-            elif effort in ("xhigh", "max"):
-                effort = "high"
-            if effort != "none":
-                payload["reasoning_effort"] = effort
+            payload["reasoning_effort"] = self.settings.openai_reasoning_effort
         return payload
 
     @staticmethod
@@ -97,12 +94,3 @@ class OpenAIClient(ChatCompletionsClient):
                     if isinstance(part, dict) and part.get("type") == "text":
                         part["prompt_cache_breakpoint"] = marker
                         return
-
-    def _post(self, payload, headers):
-        return post_with_cancel(
-            url=self._endpoint(),
-            payload=payload,
-            headers=headers,
-            timeout_seconds=self.settings.openai_timeout_seconds,
-            stop_event=self.stop_event,
-        )

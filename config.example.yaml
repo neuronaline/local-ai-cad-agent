@@ -16,8 +16,9 @@ llm:
   provider: openrouter
 
   # Optional backup/fallback provider (same format as `provider`, e.g. "vertex" or "gemini:gemini-3.8-flash").
-  # Used once if the primary client experiences a transient failure (network errors, rate limits, 5xx server errors)
-  # after its own retries. Must differ from `provider`. Leave empty ("") to disable fallback.
+  # Used when a request to the primary fails for any reason, including an invalid key, after the primary's own
+  # retries (a truncated answer is first continued on the primary). Each switch is shown in the chat.
+  # Must differ from `provider`. Leave empty ("") to disable fallback.
   fallback_provider: ""
 
   # Optional maximum completion/generation tokens ceiling across providers.
@@ -36,8 +37,8 @@ llm:
 #               context_length (optional context window override in tokens; also supported per model)
 #   openrouter: provider_order: [], force_provider: false, reasoning_max_tokens: 4096 (0 = unlimited),
 #               app_title, app_url, session_prefix, enable_anthropic_cache: true, enable_gemini_cache: true
-#   gemini:     store: true, auth_mode: api_key (or gcloud), project_id / location (gcloud only)
-#   vertex:     project_id, location: us-central1 (uses Google Cloud ADC credentials)
+#   gemini:     store: false, auth_mode: api_key (or gcloud), project_id / location (gcloud only)
+#   vertex:     project_id, location: us-central1 (uses your gcloud login)
 #   ollama:     base_url: http://localhost:11434/v1, think: true/false
 #   openai:     base_url: https://api.openai.com/v1
 #   mimo:       base_url: https://api.xiaomimimo.com/v1, timeout_seconds: 600, thinking: enabled/disabled
@@ -71,10 +72,11 @@ openrouter:
 gemini:
   # Google AI Studio / Gemini Interactions API adapter.
   # Requires GEMINI_API_KEY in .env when auth_mode is api_key.
-  auth_mode: api_key            # Authentication mode: api_key (GEMINI_API_KEY in .env) | gcloud (Application Default Credentials)
+  auth_mode: api_key            # Authentication mode: api_key (GEMINI_API_KEY in .env) | gcloud (`gcloud auth login`)
   # base_url: https://generativelanguage.googleapis.com
   # timeout_seconds: 300         # API request timeout in seconds
-  # store: true                  # Interactions API context caching and trajectory storage flag
+  # store: false                 # false by default. With true Google keeps the conversations for 55 days
+  #                              # (paid tier) or 1 day (free tier). Caching works without it.
   # project_id: ""               # GCP Project ID (only used when auth_mode is gcloud)
   # location: us-central1        # GCP Region (only used when auth_mode is gcloud)
   models:
@@ -84,7 +86,7 @@ gemini:
       # reasoning_effort: ""
 
 vertex:
-  # Google Cloud Vertex AI adapter using Google Cloud ADC (gcloud auth application-default login).
+  # Google Cloud Vertex AI adapter. Sign in with `gcloud auth login`.
   project_id: ""                # GCP Project ID; auto-detected from gcloud or GCP_PROJECT env var if left empty
   location: us-central1         # Vertex AI deployment region (e.g. us-central1, europe-west4)
   # timeout_seconds: 300         # API request timeout in seconds
@@ -108,9 +110,11 @@ openai:
   # Requires OPENAI_API_KEY in .env.
   # base_url: https://api.openai.com/v1 # OpenAI API endpoint or compatible proxy
   # timeout_seconds: 300                # Request timeout in seconds
+  # According to OpenAI's documentation, newer models accept tools on Chat Completions (which this app
+  # uses) only without reasoning, and most GPT-6 models not at all.
   models: {}
-    # gpt-6.1-sol:
-    #   reasoning_effort: medium        # none | minimal | low | medium | high | xhigh | max
+    # gpt-6-luna:
+    #   reasoning_effort: none          # sent as written: none | minimal | low | medium | high | xhigh | max
 
 mimo:
   # Xiaomi MiMo Chat Completions adapter.
@@ -142,7 +146,10 @@ agent:
 
 server:
   host: 127.0.0.1               # Network interface binding (127.0.0.1 for local machine only, 0.0.0.0 for LAN access)
+                                # With 0.0.0.0 everyone in your local network can use the app and your API keys:
+                                # there is no login. Open it by IP address, e.g. http://192.168.1.20:8000
   port: 8000                    # HTTP port for the web interface (1-65535, default: 8000)
+  # allowed_hosts: [pc.local]   # More host names the app may be opened with (e.g. a .local name or a reverse proxy)
 
 ui:
   show_info_messages: true      # Display informational toasts and status badges in the Web UI (true | false)
@@ -164,6 +171,7 @@ openscad:
 # Injected into the CAD agent prompt, Printability Advisor, and /3mf export engine.
 # Configuring your physical printer, nozzle, and filament helps the agent tailor wall thickness,
 # overhang angles, bridging tolerances, and slicer profiles to your specific setup.
+# This section is the only place for these values. Changes take effect after a restart.
 user:
   printer: ""                   # 3D printer / device model (e.g. Bambu Lab A1, Bambu Lab X1C, Prusa MK4, Ender 3 V3)
   nozzle: "0.4 mm"              # Nozzle type & diameter (e.g. Stainless Steel 0.4 mm, Hardened Steel 0.6 mm, Brass 0.4 mm)

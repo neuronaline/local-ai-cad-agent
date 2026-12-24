@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Iterable
 from pathlib import Path
 
 
@@ -69,20 +68,3 @@ def atomic_swap_directory(target_dir: Path, staging_dir: Path) -> None:
     finally:
         if backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
-
-
-def iter_view_pngs(views: Iterable[dict[str, object]]) -> Iterable[tuple[str, dict[str, object]]]:
-    """Yield ``(view_id, manifest_entry)`` pairs from a manifest's ``views`` list.
-
-    Filters out entries that are not dicts or are missing a string
-    ``view_id``; both promotion call sites used to repeat this guard
-    inline. Iteration order matches the manifest order so the helper is
-    a drop-in replacement for the previous inline list comprehensions.
-    """
-    for entry in views:
-        if not isinstance(entry, dict):
-            continue
-        view_id = entry.get("view_id")
-        if not isinstance(view_id, str):
-            continue
-        yield view_id, entry

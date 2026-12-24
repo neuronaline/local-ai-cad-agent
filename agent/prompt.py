@@ -269,12 +269,6 @@ def get_prompt_cache_key(
     return key
 
 
-def invalidate_prompt_caches() -> None:
-    """Reset all cached prompt instances so updated playbooks reload cleanly."""
-    for cache in _PROMPT_CACHES.values():
-        cache.invalidate()
-
-
 # ---------------------------------------------------------------------------
 # Centralized Prompt Catalog: Dynamic state, nudges, hints & tool schemas
 # ---------------------------------------------------------------------------
@@ -517,18 +511,9 @@ NUDGE_REASONING_ONLY_3MF = (
 
 NUDGE_3MF_MISSING_JSON = (
     "The response did not contain a valid JSON print profile block. "
-    "Please reply with ONLY the complete JSON print profile block enclosed in ```json ... ``` as requested."
+    "Please reply with ONLY the complete JSON print profile block enclosed in ```json ... ``` as requested. "
+    "`material` must be one of: PLA, PETG, TPU, ABS, ASA, PA, PA-CF, PC, PVA, HIPS."
 )
-
-NUDGE_3MF_VALIDATION_FAILED_TEMPLATE = (
-    "3MF slicer validation failed: {val_err}\n"
-    "Please fix the offending parameters and output the complete corrected JSON object enclosed in ```json ... ```."
-)
-
-
-def format_3mf_validation_failed_nudge(val_err: str) -> str:
-    """Format synthetic reminder when a 3MF slicer profile fails validation."""
-    return NUDGE_3MF_VALIDATION_FAILED_TEMPLATE.format(val_err=val_err)
 
 
 NUDGE_CONTINUE = "Continue."
@@ -600,6 +585,10 @@ TOOL_HINTS = {
     "TIMEOUT": (
         "OpenSCAD timed out. Simplify heavy CSG operations (avoid 3D minkowski(), "
         "large hull() loops, or excessive $fn/slices)."
+    ),
+    "BUILD_QUEUE_TIMEOUT": (
+        "All build slots were busy. The design was not compiled and is not the problem. "
+        "Call cad_build again."
     ),
     "MODEL_MISSING": "Create {filename} with write_file first.",
     "CAD_BUILD_FAILED": "Inspect the OpenSCAD error output, fix {filename}, and rebuild.",

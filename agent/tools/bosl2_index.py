@@ -311,14 +311,6 @@ def _ensure_index() -> tuple[dict[str, Bosl2Symbol], dict[str, Bosl2Symbol]]:
         return _INDEX, _INDEX_LOWER
 
 
-def get_symbol_entry(name: str) -> Bosl2Symbol | None:
-    """Look up a BOSL2 module or function by exact (or case-insensitive) name."""
-    if not name:
-        return None
-    index, index_lower = _ensure_index()
-    return index.get(name) or index_lower.get(name.lower())
-
-
 def format_symbol_hint(entry: Bosl2Symbol, *, max_chars: int = 220) -> str:
     """Format a compact one-line BOSL2 signature + canonical include hint."""
     prefix = f"BOSL2 signature (include <{entry.include_path}>): {entry.kind} {entry.name}("

@@ -404,22 +404,6 @@ def load_stl(stl_path: Path) -> tuple[np.ndarray, np.ndarray]:
     return unique_verts.astype(np.float64), triangles
 
 
-def _tessellate(source_shape) -> tuple[np.ndarray, np.ndarray]:
-    """Return (vertices, triangles) for an STL path, shape, or (vertices, triangles) tuple."""
-    if isinstance(source_shape, tuple) and len(source_shape) == 2 and isinstance(source_shape[0], np.ndarray):
-        return source_shape
-    if isinstance(source_shape, (str, Path)):
-        return load_stl(Path(source_shape))
-    if hasattr(source_shape, "tessellate"):
-        raw_vertices, raw_triangles = source_shape.tessellate(0.1)
-        vertices = np.array([[float(p.X), float(p.Y), float(p.Z)] for p in raw_vertices])
-        triangles = np.asarray(raw_triangles, dtype=np.int32)
-        if not len(vertices) or not len(triangles):
-            raise ValueError("Shape tessellation did not produce renderable triangles.")
-        return vertices, triangles
-    raise TypeError(f"Cannot tessellate {type(source_shape)}")
-
-
 def _worker_render(args: tuple[str, dict[str, object]]) -> dict[str, object]:
     """Render a single view in a worker process.
 
@@ -534,35 +518,22 @@ VIEW_ALIASES = _VIEW_ALIASES
 
 
 def render_views(
-    source_shape=None,
-    output_dir: Path | None = None,
+    output_dir: Path,
     *,
+    vertices: np.ndarray,
+    triangles: np.ndarray,
     max_workers: int = 4,
     required_views: int = _DEFAULT_VIEW_COUNT,
-    vertices: np.ndarray | None = None,
-    triangles: np.ndarray | None = None,
     requested_views: Sequence[str] | None = None,
     resolution: int = _WIDTH,
 ) -> dict[str, object]:
     """Render required canonical views and persist them under ``output_dir``.
 
-    The caller must supply either ``source_shape`` (which can provide
-    vertices/triangles) or the pre-tessellated ``vertices``/``triangles`` pair.
     Returns a manifest dictionary describing the rendered views; the caller is
     responsible for atomic promotion of ``output_dir`` into the review tree.
     Raises ``RuntimeError`` if any required view fails to render or its PNG is
     missing/empty — partial output is treated as a build failure.
     """
-    if output_dir is None:
-        raise ValueError("output_dir is required")
-    if (source_shape is None) == (vertices is None or triangles is None):
-        raise ValueError(
-            "render_views requires either source_shape or pre-tessellated "
-            "(vertices, triangles)."
-        )
-    if vertices is None or triangles is None:
-        vertices, triangles = _tessellate(source_shape)
-
     if requested_views:
         resolved_ids: set[str] = set()
         use_all = False

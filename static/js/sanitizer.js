@@ -97,11 +97,26 @@ export function stripToolCallTags(text, { trim = true } = {}) {
   return trim ? cleaned.trim() : cleaned;
 }
 
+// A backward walk, because a regular expression for this backtracks exponentially.
+function stripTrailingCiphertext(text, min = 40) {
+  let cut = -1;
+  let end = text.length;
+  while (end > 0) {
+    while (end > 0 && /\s/.test(text[end - 1])) end--;
+    let start = end;
+    while (start > 0 && !/\s/.test(text[start - 1])) start--;
+    if (start === 0 || end - start < min || !/^[A-Za-z0-9+/=]+$/.test(text.slice(start, end))) break;
+    cut = start;
+    end = start;
+  }
+  return cut < 0 ? text : text.slice(0, cut).trimEnd();
+}
+
 export function stripEncryptedReasoning(text) {
   if (typeof text !== 'string' || !text) return '';
   const s = text.trim();
   if (s.length >= 50 && /^[A-Za-z0-9+/=]+$/.test(s)) return '';
-  return text.replace(/(?:\r?\n|\s)+(?:[A-Za-z0-9+/=]{40,}(?:\r?\n|\s)*)+$/g, '').trim();
+  return stripTrailingCiphertext(text).trim();
 }
 
 export function normalizeHistoryContent(content) {

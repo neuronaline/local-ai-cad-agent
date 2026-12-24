@@ -1106,27 +1106,6 @@ button[aria-pressed="true"] { border-color: #5d7ed7; background: #233966; color:
   background-color: #101a2c;
   color: #e6edf8;
 }
-.composer .hardware-picker-btn {
-  height: 30px;
-  border-radius: 7px;
-  padding: 0 .44rem;
-  gap: .3rem;
-  background: #0d1727;
-  border-color: var(--line);
-  color: #d0dcf0;
-  font-size: .72rem;
-  font-weight: 500;
-  max-width: 160px;
-  min-width: 0;
-  box-shadow: none;
-}
-.composer .hardware-picker-btn:hover {
-  border-color: var(--accent);
-  background: #142238;
-  color: var(--text);
-  transform: none;
-  box-shadow: none;
-}
 .composer-footer {
   display: flex;
   align-items: center;
@@ -1148,12 +1127,6 @@ button[aria-pressed="true"] { border-color: #5d7ed7; background: #233966; color:
 @container (max-width: 340px) {
   .effort-picker {
     max-width: 135px;
-  }
-  .composer .hardware-picker-btn {
-    max-width: 120px;
-  }
-  #hardware-picker-label {
-    max-width: 85px;
   }
 }
 .send-toggle {
@@ -3018,25 +2991,6 @@ input, select, textarea { border: 1px solid var(--line); border-radius: 6px; bac
   margin-top: 0.4rem;
 }
 
-/* ── Hardware Modal ── */
-.hardware-picker-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  white-space: nowrap;
-  max-width: 140px;
-  flex-shrink: 0;
-}
-
-#hardware-picker-label {
-  display: inline-block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 100px;
-  vertical-align: middle;
-}
-
 .modal-header {
   display: flex;
   align-items: center;
@@ -3046,50 +3000,6 @@ input, select, textarea { border: 1px solid var(--line); border-radius: 6px; bac
 }
 .modal-header h3 {
   margin: 0;
-}
-.hardware-modal-content {
-  max-width: 480px;
-}
-
-.hardware-form .form-group {
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
-  margin-bottom: 0.85rem;
-}
-
-.hardware-form label {
-  font-size: 0.78rem;
-  font-weight: 500;
-  color: var(--muted);
-}
-
-.hardware-form input,
-.hardware-form select,
-.hardware-form textarea {
-  width: 100%;
-  padding: 0.5rem 0.65rem;
-  background: #090f1d;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  color: var(--text);
-  font-size: 0.82rem;
-}
-
-.hardware-form textarea {
-  resize: vertical;
-  min-height: 82px;
-  line-height: 1.45;
-}
-
-.form-row {
-  display: flex;
-  gap: 0.75rem;
-}
-
-.form-group.half {
-  flex: 1;
-  min-width: 0;
 }
 
 /* ── Floating Scroll-to-Bottom Button ── */
@@ -3228,10 +3138,6 @@ input, select, textarea { border: 1px solid var(--line); border-radius: 6px; bac
   #project-search, #project-search:focus { width: 100%; }
   .project-sort-select { flex: 0 0 auto; }
   .projects-grid { grid-template-columns: 1fr; }
-  .form-row {
-    flex-direction: column;
-    gap: 0;
-  }
   .provider-balances-grid {
     grid-template-columns: 1fr;
   }

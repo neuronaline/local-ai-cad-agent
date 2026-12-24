@@ -46,14 +46,6 @@ except ModuleNotFoundError:
     )
 
 
-# ``runner.py`` is copied into the bubblewrap workspace at execution time
-# (see :meth:`agent.tools.cad_tool.CadTool._execute`), so it cannot import
-# from the host package tree — including
-# ``agent.tools.process_runner.MAX_SANDBOX_TIMEOUT_SECONDS``. Mirror the
-# value here as a self-contained constant; the host-side cap MUST stay
-# in lock-step with this literal so the two failure modes (outer bubblewrap
-# kill vs. inner OpenSCAD timeout) remain back-to-back.
-_OPENSCAD_TIMEOUT_SECONDS = 120
 GROUND_TOL_MM = 0.05
 BED_PLANARITY_TOL_MM = 0.002
 
@@ -507,14 +499,6 @@ def _analyze_connected_components(
         "inverted_tri_mask": inverted_tri_mask,
         "components": component_summaries,
     }
-
-
-def _count_disconnected_solids(triangles: np.ndarray) -> int:
-    """Return number of disconnected mesh components beyond the first."""
-    analysis = _analyze_connected_components(
-        np.empty((0, 3), dtype=np.float64), triangles
-    )
-    return analysis["disconnected_count"]
 
 
 def _analyze_overhang_and_floating_features(
@@ -1219,6 +1203,7 @@ def _run_model(
     required_views = int(settings.get("required_views", 8) or 8)
     resolution = int(settings.get("resolution", 512) or 512)
     enable_manifold = bool(settings.get("enable_manifold", False))
+    openscad_timeout = int(settings.get("openscad_timeout_seconds", 120) or 120)
 
     # 1. Compile model.scad to binary STL (headless CGAL/CSG evaluation)
     preview_stl = Path("preview.stl")
@@ -1239,7 +1224,7 @@ def _run_model(
                 compile_cmd,
                 capture_output=True,
                 text=True,
-                timeout=_OPENSCAD_TIMEOUT_SECONDS,
+                timeout=openscad_timeout,
                 check=False,
             )
             ret, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
@@ -1262,7 +1247,7 @@ def _run_model(
                 else " Reduce $fn (<= 64, or <= 36 for threads) and simplify boolean differences."
             )
             raise RuntimeError(
-                f"OpenSCAD compilation timed out after {_OPENSCAD_TIMEOUT_SECONDS} seconds.{hint_suffix}"
+                f"OpenSCAD compilation timed out after {openscad_timeout} seconds.{hint_suffix}"
             ) from None
         except (subprocess.SubprocessError, OSError) as exc:
             ret, stdout, stderr = 1, "", str(exc)
@@ -1374,7 +1359,6 @@ def _run_model(
 
     if should_render:
         review_manifest = render_views(
-            source_shape=None,
             output_dir=review_dir,
             max_workers=render_workers,
             required_views=required_views,

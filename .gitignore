@@ -88,6 +88,5 @@ output/
 *.iges
 *.igs
 
-tests/
 AGENTS.md
 .kilo/

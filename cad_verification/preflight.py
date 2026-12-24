@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 
 class OpenScadPreflightError(ValueError):
@@ -321,6 +322,54 @@ class OpenScadPreflight:
             results.append((line_num, m.group(1)))
         return results
 
+    @staticmethod
+    def iter_assignments(
+        code: str,
+        *,
+        name_pattern: str,
+    ) -> Iterator[tuple[str, int, int, int]]:
+        """Yield ``(name, start, end, depth)`` for each assignment that starts a statement.
+
+        ``code`` must have its comments and strings blanked. A statement starts at the
+        beginning of ``code`` and after ``;``, ``{`` or ``}`` outside parentheses and brackets.
+        ``name_pattern`` must cover the name up to its ``=``, with the name as group 1.
+        ``end`` is just past the match and ``depth`` counts the enclosing braces.
+        """
+        assign_pat = re.compile(name_pattern)
+        paren_depth = 0
+        bracket_depth = 0
+        brace_depth = 0
+        stmt_ready = True
+        i = 0
+        n = len(code)
+        while i < n:
+            ch = code[i]
+            if ch == "(":
+                paren_depth += 1
+                stmt_ready = False
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif ch == "[":
+                bracket_depth += 1
+                stmt_ready = False
+            elif ch == "]":
+                bracket_depth = max(0, bracket_depth - 1)
+            elif ch in ";{}":
+                if ch == "{":
+                    brace_depth += 1
+                elif ch == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                if not (paren_depth or bracket_depth):
+                    stmt_ready = True
+            elif not ch.isspace():
+                if stmt_ready and not (paren_depth or bracket_depth):
+                    m = assign_pat.match(code, i)
+                    if m:
+                        yield m.group(1), i, m.end(), brace_depth
+                        i = m.end() - 1
+                stmt_ready = False
+            i += 1
+
     @classmethod
     def _iter_top_level_upper_assignments(cls, clean_code: str) -> list[tuple[int, str]]:
         """Return ``(line_num, name)`` for top-level UPPER_CASE variable assignments.
@@ -329,46 +378,13 @@ class OpenScadPreflight:
         (``foo(\\n    TOP = 5\\n);``) and module-scoped local variables are ignored.
         """
         stripped = cls.blank_include_directives(clean_code)
-        assign_pat = re.compile(r"([A-Z][A-Z0-9_]*)[ \t]*=(?!=)")
-        results: list[tuple[int, str]] = []
-        p_d = 0
-        k_d = 0
-        b_d = 0
-        stmt_ready = True
-        i = 0
-        n = len(stripped)
-        while i < n:
-            ch = stripped[i]
-            if ch == "(":
-                p_d += 1
-                stmt_ready = False
-            elif ch == ")":
-                p_d = max(0, p_d - 1)
-            elif ch == "[":
-                k_d += 1
-                stmt_ready = False
-            elif ch == "]":
-                k_d = max(0, k_d - 1)
-            elif ch == "{":
-                b_d += 1
-                stmt_ready = False
-            elif ch == "}":
-                b_d = max(0, b_d - 1)
-                if b_d == 0 and p_d == 0 and k_d == 0:
-                    stmt_ready = True
-            elif ch == ";":
-                if b_d == 0 and p_d == 0 and k_d == 0:
-                    stmt_ready = True
-            elif not ch.isspace():
-                if b_d == 0 and p_d == 0 and k_d == 0 and stmt_ready:
-                    m = assign_pat.match(stripped, i)
-                    if m:
-                        line_num = stripped[:i].count("\n") + 1
-                        results.append((line_num, m.group(1)))
-                        i = m.end() - 1
-                stmt_ready = False
-            i += 1
-        return results
+        return [
+            (stripped.count("\n", 0, start) + 1, name)
+            for name, start, _end, depth in cls.iter_assignments(
+                stripped, name_pattern=r"([A-Z][A-Z0-9_]*)[ \t]*=(?!=)"
+            )
+            if depth == 0
+        ]
 
     @classmethod
     def check_bosl2_imports(cls, clean_code: str) -> list[tuple[str, int, str]]:

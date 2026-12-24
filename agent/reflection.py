@@ -20,6 +20,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from agent.settings import (
     with_model_selection,
     with_reasoning_effort,
 )
+from agent.spending import LESSONS_PROJECT, SpendingStore
 
 _LOG = logging.getLogger(__name__)
 
@@ -542,48 +544,60 @@ class ReflectionStreamFilter:
         return rem
 
 
-class SensesStore:
-    """Global store for reusable OpenSCAD / BOSL2 lessons across projects."""
+class _JsonEntryStore:
+    """One JSON document of numbered entries, shared by all projects.
+
+    A file that cannot be understood is renamed, never overwritten, so that its
+    content can be recovered by hand.
+    """
+
+    filename: str
+    lock_prefix: str
 
     def __init__(self, workspace_root: Path) -> None:
         self.workspace_root = Path(workspace_root).expanduser().resolve()
-        self.path = _reflection_dir(self.workspace_root) / SENSES_FILENAME
-        self.backup_path = _reflection_dir(self.workspace_root) / SENSES_BACKUP_FILENAME
-        self._lock_key = f"senses:{self.workspace_root}"
+        self.path = _reflection_dir(self.workspace_root) / self.filename
+        self._lock_key = f"{self.lock_prefix}:{self.workspace_root}"
+
+    def _parse_entry(self, item: dict[str, Any], seen_ids: set[int]) -> dict[str, Any] | None:
+        """Return the cleaned entry, or None to drop it."""
+        raise NotImplementedError
+
+    @staticmethod
+    def _claim_id(item: dict[str, Any], seen_ids: set[int]) -> int:
+        entry_id = item.get("id")
+        if isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id < 1 or entry_id in seen_ids:
+            entry_id = max(seen_ids, default=0) + 1
+        seen_ids.add(entry_id)
+        return entry_id
 
     def _read_unlocked(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return {"schema_version": 1, "updated_at": "", "entries": []}
+        """Read the document. ``OSError`` propagates: an unreadable file is not an empty one."""
+        empty: dict[str, Any] = {"schema_version": 1, "updated_at": "", "entries": []}
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            _LOG.warning("Could not parse %s; treating as empty.", self.path)
-            return {"schema_version": 1, "updated_at": "", "entries": []}
-        if not isinstance(raw, dict):
-            return {"schema_version": 1, "updated_at": "", "entries": []}
-        entries = raw.get("entries")
-        if not isinstance(entries, list):
-            entries = []
+            data = self.path.read_bytes()
+        except FileNotFoundError:
+            return empty
+        if not data:
+            return empty
+        try:
+            raw = json.loads(data.decode("utf-8"))
+            entries = raw["entries"]
+            if not isinstance(entries, list):
+                raise TypeError("'entries' is not a list")
+        except (ValueError, KeyError, TypeError):
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            kept = self.path.with_name(f"{self.path.name}.corrupt-{stamp}")
+            self.path.rename(kept)
+            _LOG.warning("Could not parse %s; kept it as %s.", self.path, kept.name)
+            return empty
         valid_entries: list[dict[str, Any]] = []
         seen_ids: set[int] = set()
         for item in entries:
-            if not isinstance(item, dict):
-                continue
-            lesson = _normalize_lesson(str(item.get("lesson") or ""))
-            if not lesson:
-                continue
-            entry_id = item.get("id")
-            if isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id < 1 or entry_id in seen_ids:
-                entry_id = max(seen_ids, default=0) + 1
-            seen_ids.add(entry_id)
-            valid_entries.append(
-                {
-                    "id": entry_id,
-                    "lesson": lesson,
-                    "created_at": str(item.get("created_at") or ""),
-                    "model": str(item.get("model") or ""),
-                }
-            )
+            if isinstance(item, dict):
+                entry = self._parse_entry(item, seen_ids)
+                if entry is not None:
+                    valid_entries.append(entry)
         return {
             "schema_version": 1,
             "updated_at": str(raw.get("updated_at") or ""),
@@ -598,18 +612,47 @@ class SensesStore:
         }
         atomic_write_json(self.path, doc)
 
-    def _write_backup_unlocked(self, doc: dict[str, Any]) -> bool:
-        if not doc.get("entries") and not self.path.exists():
-            return False
-        atomic_write_json(self.backup_path, doc)
-        return True
-
     def load(self) -> dict[str, Any]:
         with _REFLECTION_LOCKS.acquire(self._lock_key):
             return self._read_unlocked()
 
     def entries(self) -> list[dict[str, Any]]:
         return list(self.load()["entries"])
+
+    def clear(self) -> int:
+        with _REFLECTION_LOCKS.acquire(self._lock_key):
+            doc = self._read_unlocked()
+            count = len(doc["entries"])
+            self._write_unlocked([])
+            return count
+
+
+class SensesStore(_JsonEntryStore):
+    """Global store for reusable OpenSCAD / BOSL2 lessons across projects."""
+
+    filename = SENSES_FILENAME
+    lock_prefix = "senses"
+
+    def __init__(self, workspace_root: Path) -> None:
+        super().__init__(workspace_root)
+        self.backup_path = _reflection_dir(self.workspace_root) / SENSES_BACKUP_FILENAME
+
+    def _parse_entry(self, item: dict[str, Any], seen_ids: set[int]) -> dict[str, Any] | None:
+        lesson = _normalize_lesson(str(item.get("lesson") or ""))
+        if not lesson:
+            return None
+        return {
+            "id": self._claim_id(item, seen_ids),
+            "lesson": lesson,
+            "created_at": str(item.get("created_at") or ""),
+            "model": str(item.get("model") or ""),
+        }
+
+    def _write_backup_unlocked(self, doc: dict[str, Any]) -> bool:
+        if not doc.get("entries") and not self.path.exists():
+            return False
+        atomic_write_json(self.backup_path, doc)
+        return True
 
     def add_lessons(self, lessons: list[str], *, model: str = "") -> AddLessonsResult:
         with _REFLECTION_LOCKS.acquire(self._lock_key):
@@ -724,8 +767,16 @@ class SensesStore:
             self._write_unlocked(new_entries)
             return new_entries, backup_created
 
+    def _entries_for_hints(self) -> list[dict[str, Any]]:
+        """Entries for prompts and tool hints, which never write and must not fail a run."""
+        try:
+            return self.entries()
+        except OSError as error:
+            _LOG.warning("Could not read %s: %s", self.path, error)
+            return []
+
     def format_for_context(self, max_entries: int = SENSES_MAX_INJECT) -> str:
-        items = self.entries()
+        items = self._entries_for_hints()
         if not items:
             return ""
         selected = items[-max_entries:] if len(items) > max_entries else items
@@ -735,7 +786,7 @@ class SensesStore:
         """Return up to ``limit`` lessons relevant to an OpenSCAD error or finding."""
         if not error_text or limit <= 0:
             return []
-        items = self.entries()
+        items = self._entries_for_hints()
         if not items:
             return []
 
@@ -775,75 +826,30 @@ class SensesStore:
         return [row[2] for row in scored[:limit]]
 
 
-class MalfunctionStore:
+class MalfunctionStore(_JsonEntryStore):
     """Global opt-in store for tool friction and malfunction reports."""
 
-    def __init__(self, workspace_root: Path) -> None:
-        self.workspace_root = Path(workspace_root).expanduser().resolve()
-        self.path = _reflection_dir(self.workspace_root) / MALFUNCTIONS_FILENAME
-        self._lock_key = f"malfunctions:{self.workspace_root}"
+    filename = MALFUNCTIONS_FILENAME
+    lock_prefix = "malfunctions"
 
-    def _read_unlocked(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return {"schema_version": 1, "updated_at": "", "entries": []}
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            _LOG.warning("Could not parse %s; treating as empty.", self.path)
-            return {"schema_version": 1, "updated_at": "", "entries": []}
-        if not isinstance(raw, dict):
-            return {"schema_version": 1, "updated_at": "", "entries": []}
-        entries = raw.get("entries")
-        if not isinstance(entries, list):
-            entries = []
-        valid_entries: list[dict[str, Any]] = []
-        seen_ids: set[int] = set()
-        for item in entries:
-            if not isinstance(item, dict):
-                continue
-            summary = _normalize_whitespace(str(item.get("summary") or ""))
-            if not summary:
-                continue
-            entry_id = item.get("id")
-            if isinstance(entry_id, bool) or not isinstance(entry_id, int) or entry_id < 1 or entry_id in seen_ids:
-                entry_id = max(seen_ids, default=0) + 1
-            seen_ids.add(entry_id)
-            raw_tools = item.get("tool_names")
-            tools = (
-                _sanitize_tool_names(" ".join(str(t) for t in raw_tools))
-                if isinstance(raw_tools, list)
-                else _sanitize_tool_names(str(raw_tools or ""))
-            )
-            valid_entries.append(
-                {
-                    "id": entry_id,
-                    "timestamp": str(item.get("timestamp") or ""),
-                    "model": str(item.get("model") or ""),
-                    "run_id": str(item.get("run_id") or ""),
-                    "tool_names": tools,
-                    "summary": summary,
-                }
-            )
+    def _parse_entry(self, item: dict[str, Any], seen_ids: set[int]) -> dict[str, Any] | None:
+        summary = _normalize_whitespace(str(item.get("summary") or ""))
+        if not summary:
+            return None
+        raw_tools = item.get("tool_names")
+        tools = (
+            _sanitize_tool_names(" ".join(str(t) for t in raw_tools))
+            if isinstance(raw_tools, list)
+            else _sanitize_tool_names(str(raw_tools or ""))
+        )
         return {
-            "schema_version": 1,
-            "updated_at": str(raw.get("updated_at") or ""),
-            "entries": valid_entries,
+            "id": self._claim_id(item, seen_ids),
+            "timestamp": str(item.get("timestamp") or ""),
+            "model": str(item.get("model") or ""),
+            "run_id": str(item.get("run_id") or ""),
+            "tool_names": tools,
+            "summary": summary,
         }
-
-    def _write_unlocked(self, entries: list[dict[str, Any]]) -> None:
-        doc = {
-            "schema_version": 1,
-            "updated_at": utc_now_iso(),
-            "entries": entries,
-        }
-        atomic_write_json(self.path, doc)
-
-    def load(self) -> dict[str, Any]:
-        with _REFLECTION_LOCKS.acquire(self._lock_key):
-            return self._read_unlocked()
-
-    def entries(self) -> list[dict[str, Any]]:
-        return list(self.load()["entries"])
 
     def add_entry(
         self,
@@ -874,13 +880,6 @@ class MalfunctionStore:
             existing.append(entry)
             self._write_unlocked(existing)
             return entry
-
-    def clear(self) -> int:
-        with _REFLECTION_LOCKS.acquire(self._lock_key):
-            doc = self._read_unlocked()
-            count = len(doc["entries"])
-            self._write_unlocked([])
-            return count
 
     def export_markdown(self, entries: list[dict[str, Any]] | None = None) -> str:
         items = self.entries() if entries is None else entries
@@ -1067,6 +1066,34 @@ def _extract_json_string_list(raw_text: str) -> list[str]:
     return cleaned
 
 
+def _record_compaction_cost(
+    settings: Settings, client: Any, usage: dict[str, Any] | None
+) -> None:
+    """Book a compaction call in the spending ledger. Never fails the compaction."""
+    if not usage:
+        return
+    try:
+        from agent.llm_base import extract_usage_summary
+
+        summary = extract_usage_summary(usage)
+        SpendingStore.record_usage(
+            settings.workspace_root,
+            project=LESSONS_PROJECT,
+            # With a fallback configured, the client knows which model answered.
+            provider=canonical_provider(
+                getattr(client, "last_provider", None) or settings.llm_provider
+            ),
+            model_key=getattr(client, "last_model_key", None) or settings.active_model_key,
+            prompt_tokens=summary["prompt_tokens"],
+            completion_tokens=summary["completion_tokens"],
+            cached_tokens=summary["cached_tokens"],
+            reasoning_tokens=summary["reasoning_tokens"],
+            cost=summary["cost"],
+        )
+    except Exception as error:  # noqa: BLE001 - bookkeeping only
+        _LOG.warning("Failed to record the cost of a lesson compaction: %s", error)
+
+
 def compact_senses_with_llm(
     workspace_root: Path,
     settings: Settings,
@@ -1121,6 +1148,8 @@ def compact_senses_with_llm(
             "Return ONLY the compacted JSON array of strings."
         )
 
+        from agent.llm_base import CompletionTruncatedError
+
         if llm_client_factory is None:
             from agent.llm_base import create_llm_client
 
@@ -1128,13 +1157,24 @@ def compact_senses_with_llm(
         else:
             client = llm_client_factory(effective_settings)
 
-        response = client.chat(
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            tools=None,
-            max_attempts=2,
+        try:
+            response = client.chat(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                tools=None,
+                max_attempts=2,
+            )
+        except CompletionTruncatedError as error:
+            _record_compaction_cost(effective_settings, client, error.usage)
+            raise
+        finally:
+            if llm_client_factory is None:
+                client.close()
+        # Before the answer is checked: a rejected one is billed too.
+        _record_compaction_cost(
+            effective_settings, client, response.get("usage") if isinstance(response, dict) else None
         )
         choices = response.get("choices") if isinstance(response, dict) else None
         raw_content = ""
@@ -1144,6 +1184,10 @@ def compact_senses_with_llm(
                 raw_content = str(msg.get("content") or "")
 
         compacted_lessons = _extract_json_string_list(raw_content)
+        if not compacted_lessons:
+            raise CompactionOutputError(
+                f"The model returned no usable lessons. The existing {before_count} were kept."
+            )
         if len(compacted_lessons) > before_count:
             raise CompactionOutputError(
                 f"Compaction grew lesson count ({before_count} -> {len(compacted_lessons)}); aborted."

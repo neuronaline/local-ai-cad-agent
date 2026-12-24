@@ -16,7 +16,6 @@ import logging
 import os
 import re
 import threading
-import time
 import uuid
 from copy import deepcopy
 from typing import Any
@@ -24,25 +23,21 @@ from typing import Any
 from agent.activity_log import summarize_llm_messages
 from agent.llm_base import (
     BaseLLMClient,
-    CompletionTruncatedError,
     RequestCancelled,
     THOUGHT_SIGNATURE_SENTINEL,
     TOOL_IMAGE_PROMPT,
     StreamResponseError,
     _force_close_response,
     attach_thought_signature,
-    check_moderation_rejection,
     _stream_error_detail,
-    extract_text_tool_calls,
-    extract_think_tags,
     get_thought_signature,
     is_continuation_messages,
-    iter_lines_with_cancel,
     normalize_messages,
     post_with_cancel,
     relocate_tool_images,
     strip_encrypted_reasoning,
 )
+from agent.llm_stream import StreamAccumulator, iter_sse_events
 from agent.prompt import NUDGE_CONTINUE
 from agent.settings import Settings
 
@@ -342,6 +337,11 @@ def _extract_text(obj: Any) -> str:
     return ""
 
 
+_COMPLETION_EVENTS = ("interaction.completed", "interaction.complete", "response.completed")
+_SUCCESS_STATUSES = frozenset({"completed", "complete", "done", "stop", "end_turn", "requires_action"})
+_TERMINAL_STATUSES = _SUCCESS_STATUSES | {"incomplete", "requires_continuation", "failed", "cancelled"}
+
+
 def parse_interactions_stream(
     response: Any,
     *,
@@ -351,76 +351,33 @@ def parse_interactions_stream(
     idle_timeout: float = 300.0,
 ) -> dict[str, Any]:
     """Parse Server-Sent Events from the Interactions API."""
-    content = ""
-    reasoning_text = ""
-    tool_calls: dict[str, dict[str, Any]] = {}
+    answer = StreamAccumulator(
+        response,
+        provider_label=provider_label,
+        stop_event=stop_event,
+        stream_callback=stream_callback,
+    )
     step_meta: dict[str, dict[str, Any]] = {}
     active_step: dict[str, Any] = {}
     last_thought_signature: str | None = None
-    last_usage: dict[str, Any] | None = None
     interaction_id: str | None = None
-    finish_reason: str | None = None
-    finish_time: float | None = None
-    last_activity_time = time.monotonic()
-    current_event_type: str | None = None
+    # How the provider says the interaction ended; None while it has not said.
+    terminal_status: str | None = None
+    terminal_error: Any = None
     step_had_arg_delta: set[str] = set()
     step_had_text_delta: set[str] = set()
 
     try:
-        for raw_line in iter_lines_with_cancel(response, stop_event=stop_event):
-            if stop_event and stop_event.is_set():
-                _force_close_response(response)
-                raise RequestCancelled(f"{provider_label} request cancelled.")
-            now = time.monotonic()
-            if raw_line is None:
-                if finish_reason is not None and finish_time is not None:
-                    if last_usage is not None or (now - finish_time) >= 1.0:
-                        break
-                elif idle_timeout > 0 and (now - last_activity_time) >= idle_timeout:
-                    _force_close_response(response)
-                    raise StreamResponseError(
-                        f"{provider_label} stream timed out after {idle_timeout:.0f}s of inactivity.",
-                        retryable=not (content or tool_calls),
-                    )
-                continue
-            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
-            if not line:
-                current_event_type = None
-                continue
-            line = line.strip()
-            if line.startswith("event:"):
-                current_event_type = line[6:].strip()
-                last_activity_time = now
-                continue
-            if not line.startswith("data:"):
-                if finish_reason is not None and finish_time is not None:
-                    if last_usage is not None or (now - finish_time) >= 1.0:
-                        break
-                elif idle_timeout > 0 and (now - last_activity_time) >= idle_timeout:
-                    _force_close_response(response)
-                    raise StreamResponseError(
-                        f"{provider_label} stream timed out after {idle_timeout:.0f}s of inactivity.",
-                        retryable=not (content or tool_calls),
-                    )
-                continue
-            last_activity_time = now
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                break
-            if not payload:
-                continue
-            try:
-                event = json.loads(payload)
-            except json.JSONDecodeError as error:
-                raise RuntimeError(f"{provider_label} returned malformed streaming JSON.") from error
-
+        for current_event_type, event in iter_sse_events(
+            response, answer, idle_timeout=idle_timeout, named_events=True
+        ):
             if not isinstance(event, dict):
                 continue
 
             if "error" in event:
                 raise StreamResponseError(
                     f"{provider_label} stream failed: {_stream_error_detail(event['error'])}",
-                    retryable=not (content or tool_calls),
+                    retryable=not answer.has_output,
                 )
 
             interaction_obj = (
@@ -455,19 +412,17 @@ def parse_interactions_stream(
             )
 
             if ev_finish:
-                if finish_reason is None:
-                    finish_time = time.monotonic()
-                finish_reason = str(ev_finish)
-            elif ev_status:
-                status_val = str(ev_status)
-                if status_val.lower() in ("completed", "complete", "done", "stop", "end_turn", "cancelled", "failed"):
-                    if finish_reason is None:
-                        finish_time = time.monotonic()
-                    finish_reason = status_val
-            elif event_type_str in ("interaction.completed", "interaction.complete", "response.completed"):
-                if finish_reason is None:
-                    finish_time = time.monotonic()
-                    finish_reason = "completed"
+                answer.finish_reason = str(ev_finish)
+            # Only the interaction's own status counts, never that of a single step.
+            status_val = str(ev_status or "").strip().lower()
+            if event_type_str in _COMPLETION_EVENTS:
+                terminal_status = status_val or "completed"
+            elif status_val in _TERMINAL_STATUSES:
+                terminal_status = status_val
+            if terminal_status in ("failed", "cancelled"):
+                terminal_error = interaction_obj.get("error") or terminal_error
+            if ev_finish or terminal_status:
+                answer.announce_end()
 
             usage_meta = (
                 event.get("usage")
@@ -506,7 +461,7 @@ def parse_interactions_stream(
                     or usage_meta.get("total_token_count")
                     or (int(p_tokens) + int(c_tokens))
                 )
-                last_usage = {
+                answer.usage = {
                     "prompt_tokens": int(p_tokens),
                     "completion_tokens": int(c_tokens),
                     "total_tokens": int(tot_tokens),
@@ -572,13 +527,13 @@ def parse_interactions_stream(
                         arg_str = json.dumps(raw_args)
                     elif isinstance(raw_args, str) and raw_args:
                         arg_str = raw_args
-                    entry = tool_calls.setdefault(
+                    entry = answer.tool_calls.setdefault(
                         call_id,
                         {
                             "id": call_id,
                             "type": "function",
                             "function": {"name": fn_name, "arguments": "{}"},
-                            "index": len(tool_calls),
+                            "index": len(answer.tool_calls),
                         },
                     )
                     if fn_name and not entry["function"]["name"]:
@@ -587,25 +542,16 @@ def parse_interactions_stream(
                         entry["function"]["arguments"] = arg_str
                     if sig and not entry.get("thought_signature"):
                         entry["thought_signature"] = str(sig)
-                    if stream_callback and event_type in ("step.start", "interaction.step.start") and (fn_name or arg_str):
-                        stream_callback(
-                            {
-                                "type": "tool_call",
-                                "index": entry["index"],
-                                "id": call_id,
-                                "name": entry["function"]["name"],
-                                "name_delta": fn_name,
-                                "arguments_delta": arg_str,
-                            }
-                        )
+                    if event_type in ("step.start", "interaction.step.start") and (fn_name or arg_str):
+                        answer.emit_tool_call(entry, entry["index"], fn_name, arg_str)
                 elif stype == "thought" and event_type in ("step.stop", "interaction.step.done"):
                     th_text = _extract_text(step_obj.get("summary")) or _extract_text(step_obj.get("content"))
                     if th_text and (not sid or str(sid) not in step_had_text_delta):
-                        reasoning_text += th_text
+                        answer.reasoning_text += th_text
                 elif stype == "model_output" and event_type in ("step.stop", "interaction.step.done"):
                     out_text = _extract_text(step_obj.get("content")) or _extract_text(step_obj.get("output"))
                     if out_text and (not sid or str(sid) not in step_had_text_delta):
-                        content += out_text
+                        answer.content += out_text
 
                 active_step = step_info
                 if sid:
@@ -657,11 +603,9 @@ def parse_interactions_stream(
                         or _extract_text(delta.get("text"))
                     )
                     if th:
-                        reasoning_text += th
                         if delta_sid:
                             step_had_text_delta.add(str(delta_sid))
-                        if stream_callback:
-                            stream_callback({"type": "reasoning", "delta": th})
+                        answer.add_reasoning(th)
 
                 # 2. Function call / arguments_delta events
                 elif (
@@ -685,8 +629,8 @@ def parse_interactions_stream(
                         or matched_step.get("id")
                     )
                     if not call_id:
-                        if tool_calls and not fc_data.get("name"):
-                            call_id = list(tool_calls.keys())[-1]
+                        if answer.tool_calls and not fc_data.get("name"):
+                            call_id = list(answer.tool_calls.keys())[-1]
                         else:
                             call_id = f"call_{uuid.uuid4().hex[:8]}"
                     call_id = str(call_id)
@@ -702,13 +646,13 @@ def parse_interactions_stream(
                     if isinstance(args_delta, dict):
                         args_delta = json.dumps(args_delta)
 
-                    entry = tool_calls.setdefault(
+                    entry = answer.tool_calls.setdefault(
                         call_id,
                         {
                             "id": call_id,
                             "type": "function",
                             "function": {"name": fn_name, "arguments": ""},
-                            "index": len(tool_calls),
+                            "index": len(answer.tool_calls),
                         },
                     )
                     if fn_name and not entry["function"]["name"]:
@@ -728,17 +672,7 @@ def parse_interactions_stream(
                     if sig and not entry.get("thought_signature"):
                         entry["thought_signature"] = str(sig)
 
-                    if stream_callback:
-                        stream_callback(
-                            {
-                                "type": "tool_call",
-                                "index": entry["index"],
-                                "id": call_id,
-                                "name": entry["function"]["name"],
-                                "name_delta": fn_name,
-                                "arguments_delta": args_delta,
-                            }
-                        )
+                    answer.emit_tool_call(entry, entry["index"], fn_name, args_delta)
 
                 # 3. Text deltas
                 elif delta_type in ("text", "model_output", "model_generation") or "text" in delta or active_step_type == "model_output":
@@ -748,11 +682,9 @@ def parse_interactions_stream(
                         or _extract_text(delta.get("output"))
                     )
                     if t:
-                        content += t
                         if delta_sid:
                             step_had_text_delta.add(str(delta_sid))
-                        if stream_callback:
-                            stream_callback({"type": "content", "delta": t})
+                        answer.add_text(t)
 
             # Handle direct step completions or full step items in the event / interaction
             steps = event.get("steps") or interaction_obj.get("steps") or []
@@ -764,14 +696,14 @@ def parse_interactions_stream(
                     s_sig = s.get("signature") or s.get("thought_signature")
                     if s_sig:
                         last_thought_signature = str(s_sig)
-                    if stype in ("model_output", "model_generation") and not content:
+                    if stype in ("model_output", "model_generation") and not answer.content:
                         out_t = _extract_text(s.get("content")) or _extract_text(s.get("output")) or _extract_text(s.get("text"))
                         if out_t:
-                            content += out_t
-                    elif stype == "thought" and not reasoning_text:
+                            answer.content += out_t
+                    elif stype == "thought" and not answer.reasoning_text:
                         th_t = _extract_text(s.get("summary")) or _extract_text(s.get("content"))
                         if th_t:
-                            reasoning_text += th_t
+                            answer.reasoning_text += th_t
                     elif stype == "function_call":
                         cid = str(
                             s.get("call_id")
@@ -786,17 +718,13 @@ def parse_interactions_stream(
                             "id": cid,
                             "type": "function",
                             "function": {"name": fname, "arguments": arg_str},
-                            "index": tool_calls.get(cid, {}).get("index", len(tool_calls)),
+                            "index": answer.tool_calls.get(cid, {}).get("index", len(answer.tool_calls)),
                         }
                         sig = s_sig or last_thought_signature
                         if sig:
                             tc_entry["thought_signature"] = str(sig)
-                        tool_calls[cid] = tc_entry
-            if (
-                event_type_str in ("interaction.completed", "interaction.complete", "response.completed")
-                and finish_reason is not None
-                and last_usage is not None
-            ):
+                        answer.tool_calls[cid] = tc_entry
+            if event_type_str in _COMPLETION_EVENTS and answer.usage is not None:
                 break
 
     except Exception as err:
@@ -805,229 +733,39 @@ def parse_interactions_stream(
             raise
         if stop_event and stop_event.is_set():
             raise RequestCancelled(f"{provider_label} request cancelled.") from err
-        had_partial = bool(content or tool_calls or reasoning_text)
-        if finish_reason is not None and had_partial:
-            pass
-        else:
+        # After a successful end only the closing of the connection can have failed.
+        if terminal_status not in _SUCCESS_STATUSES:
+            if isinstance(err, StreamResponseError):
+                raise
             raise StreamResponseError(
                 f"{provider_label} streaming error: {err}",
-                retryable=not (content or tool_calls),
+                retryable=not answer.has_output,
             ) from err
 
-    if stop_event and stop_event.is_set():
-        _force_close_response(response)
-        raise RequestCancelled(f"{provider_label} request cancelled.")
-
-    # Fallback tag cleanup
-    content, extracted_reasoning = extract_think_tags(content, reasoning_text)
-    if extracted_reasoning:
-        reasoning_text = extracted_reasoning
-
-    cleaned_content, text_calls = extract_text_tool_calls(content)
-    content = cleaned_content
-    if not tool_calls and text_calls:
-        for idx, call in enumerate(text_calls):
-            cid = call.get("id") or f"call_{uuid.uuid4().hex[:8]}"
-            call["id"] = cid
-            tool_calls[cid] = call
-
-    check_moderation_rejection(
-        provider_label=provider_label,
-        finish_reason=finish_reason,
-        content=content,
-        tool_calls=tool_calls,
-    )
-
-    finish_norm = str(finish_reason or "").strip().lower()
-    if finish_norm in ("length", "max_tokens"):
-        raise CompletionTruncatedError(
-            f"{provider_label} completion was truncated (finish_reason={finish_reason!r}); "
-            "token limit was reached before completion. Consider increasing 'llm.max_completion_tokens' "
-            "in config.yaml or reducing 'reasoning_effort'.",
-            partial_content=content,
-            reasoning_text=reasoning_text,
-            partial_tool_calls=list(tool_calls.values()) if tool_calls else [],
-            provider_label=provider_label,
-            usage=last_usage,
-        )
-
-    if not content and not tool_calls:
-        if reasoning_text.strip() and (finish_reason is None or finish_norm in ("stop", "completed", "end_turn")):
-            content = ""
-        else:
-            reason = finish_reason or "unknown"
-            raise RuntimeError(
-                f"{provider_label} returned an empty completion (finish_reason={reason!r})."
+    def check_end() -> None:
+        if terminal_status in ("incomplete", "requires_continuation"):
+            answer.finish_reason = "length"
+        elif terminal_status in ("failed", "cancelled"):
+            detail = _stream_error_detail(terminal_error) if terminal_error else terminal_status
+            raise StreamResponseError(
+                f"{provider_label} stream failed: {detail}",
+                retryable=not answer.has_output,
             )
+        elif terminal_status is None and answer.finish_reason is None and not answer.saw_done:
+            answer.raise_lost()
 
-    message: dict[str, Any] = {"role": "assistant", "content": content or None}
+    message = answer.finish(signature=last_thought_signature, check_end=check_end)
     if last_thought_signature:
         attach_thought_signature(message, last_thought_signature)
-    if tool_calls:
-        for tc in tool_calls.values():
-            if not tc.get("function", {}).get("arguments"):
-                tc.setdefault("function", {})["arguments"] = "{}"
-            attach_thought_signature(tc, tc.get("thought_signature") or last_thought_signature)
-        message["tool_calls"] = list(tool_calls.values())
-    if reasoning_text.strip():
-        clean_r = strip_encrypted_reasoning(reasoning_text)
-        if clean_r:
-            message["reasoning"] = clean_r
+    for call in message.get("tool_calls", []):
+        if not call["function"].get("arguments"):
+            call["function"]["arguments"] = "{}"
+    if not answer.reasoning_text.strip():
+        message.pop("reasoning", None)
 
-    res: dict[str, Any] = {
-        "choices": [{"message": message}],
-        "usage": last_usage,
-    }
+    result: dict[str, Any] = {"choices": [{"message": message}], "usage": answer.usage}
     if interaction_id:
-        res["id"] = interaction_id
-    return res
-
-
-def parse_interactions_response(body: dict[str, Any]) -> dict[str, Any]:
-    """Parse non-streaming JSON response from the Interactions API."""
-    content = ""
-    reasoning_text = ""
-    tool_calls: list[dict[str, Any]] = []
-    last_thought_signature: str | None = None
-
-    steps = body.get("steps") or []
-    for step in steps:
-        if not isinstance(step, dict):
-            continue
-        step_type = step.get("type") or step.get("step_type")
-        step_sig = step.get("signature") or step.get("thought_signature")
-        if step_sig:
-            last_thought_signature = str(step_sig)
-        if step_type in ("model_output", "model_generation"):
-            out_t = _extract_text(step.get("content")) or _extract_text(step.get("output")) or _extract_text(step.get("text"))
-            if out_t:
-                content += out_t
-        elif step_type in ("thought", "thought_summary"):
-            th_t = _extract_text(step.get("summary")) or _extract_text(step.get("content")) or _extract_text(step.get("thought"))
-            if th_t:
-                reasoning_text += th_t
-        elif step_type == "function_call":
-            call_id = step.get("call_id") or step.get("id") or step.get("step_id") or f"call_{uuid.uuid4().hex[:8]}"
-            fn_name = step.get("name") or ""
-            args = step.get("args") or step.get("arguments") or {}
-            arg_str = json.dumps(args) if isinstance(args, dict) else str(args)
-            tc_dict: dict[str, Any] = {
-                "id": call_id,
-                "type": "function",
-                "function": {"name": fn_name, "arguments": arg_str},
-            }
-            if step_sig or last_thought_signature:
-                tc_dict["thought_signature"] = step_sig or last_thought_signature
-            tool_calls.append(tc_dict)
-
-    usage_meta = body.get("usage") or body.get("usage_metadata")
-    usage: dict[str, Any] | None = None
-    if isinstance(usage_meta, dict):
-        p_tokens = (
-            usage_meta.get("prompt_tokens")
-            or usage_meta.get("prompt_token_count")
-            or usage_meta.get("total_input_tokens")
-            or 0
-        )
-        c_tokens = (
-            usage_meta.get("completion_tokens")
-            or usage_meta.get("candidates_token_count")
-            or usage_meta.get("total_output_tokens")
-            or 0
-        )
-        r_tokens = (
-            usage_meta.get("reasoning_tokens")
-            or usage_meta.get("thoughts_token_count")
-            or usage_meta.get("total_thought_tokens")
-            or 0
-        )
-        cached_tokens = (
-            usage_meta.get("cached_content_token_count")
-            or usage_meta.get("cached_tokens")
-            or usage_meta.get("total_cached_tokens")
-            or (usage_meta.get("prompt_tokens_details") or {}).get("cached_tokens")
-            or 0
-        )
-        tot_tokens = (
-            usage_meta.get("total_tokens")
-            or usage_meta.get("total_token_count")
-            or (int(p_tokens) + int(c_tokens))
-        )
-        usage = {
-            "prompt_tokens": int(p_tokens),
-            "completion_tokens": int(c_tokens),
-            "total_tokens": int(tot_tokens),
-            "reasoning_tokens": int(r_tokens),
-            "completion_tokens_details": {
-                "reasoning_tokens": int(r_tokens),
-            },
-            "prompt_tokens_details": {
-                "cached_tokens": int(cached_tokens),
-            },
-        }
-
-    content, extracted_reasoning = extract_think_tags(content, reasoning_text)
-    if extracted_reasoning:
-        reasoning_text = extracted_reasoning
-
-    cleaned_content, text_calls = extract_text_tool_calls(content)
-    content = cleaned_content
-    if not tool_calls and text_calls:
-        for tc in text_calls:
-            if not tc.get("id"):
-                tc["id"] = f"call_{uuid.uuid4().hex[:8]}"
-        tool_calls = text_calls
-
-    finish_reason = body.get("finish_reason") or body.get("status")
-    check_moderation_rejection(
-        provider_label="Google AI Studio",
-        finish_reason=finish_reason,
-        content=content,
-        tool_calls=tool_calls,
-    )
-
-    finish_norm = str(finish_reason or "").strip().lower()
-    if finish_norm in ("length", "max_tokens"):
-        raise CompletionTruncatedError(
-            f"Google AI Studio completion was truncated (finish_reason={finish_reason!r}); "
-            "token limit was reached before completion. Consider increasing 'llm.max_completion_tokens' "
-            "in config.yaml or reducing 'reasoning_effort'.",
-            partial_content=content,
-            reasoning_text=reasoning_text,
-            partial_tool_calls=tool_calls,
-            provider_label="Google AI Studio",
-            usage=usage,
-        )
-
-    if not content and not tool_calls:
-        if reasoning_text.strip() and (finish_reason is None or finish_norm in ("stop", "completed", "end_turn")):
-            content = ""
-        else:
-            reason = finish_reason or "unknown"
-            raise RuntimeError(
-                f"Google AI Studio returned an empty completion (finish_reason={reason!r})."
-            )
-
-    message: dict[str, Any] = {"role": "assistant", "content": content or None}
-    if last_thought_signature:
-        attach_thought_signature(message, last_thought_signature)
-    if tool_calls:
-        for tc in tool_calls:
-            if not tc.get("function", {}).get("arguments"):
-                tc.setdefault("function", {})["arguments"] = "{}"
-            attach_thought_signature(tc, tc.get("thought_signature") or last_thought_signature)
-        message["tool_calls"] = tool_calls
-    if reasoning_text.strip():
-        clean_r = strip_encrypted_reasoning(reasoning_text)
-        if clean_r:
-            message["reasoning"] = clean_r
-
-    result: dict[str, Any] = {
-        "choices": [{"message": message}],
-        "usage": usage,
-    }
-    if "id" in body:
-        result["id"] = body["id"]
+        result["id"] = interaction_id
     return result
 
 
@@ -1129,6 +867,7 @@ class GoogleInteractionsClient(BaseLLMClient):
         separator = "&" if "?" in url else "?"
         url_with_param = f"{url}{separator}alt=sse"
         return post_with_cancel(
+            connection=self._connection,
             url=url_with_param,
             payload=payload,
             headers=headers,
@@ -1152,9 +891,6 @@ class GoogleInteractionsClient(BaseLLMClient):
             if isinstance(result, dict) and "id" in result:
                 self._last_interaction_id = result["id"]
             return result
-        except CompletionTruncatedError as trunc_err:
-            self.last_usage = trunc_err.usage if isinstance(trunc_err.usage, dict) else None
-            raise
         finally:
             with self._response_lock:
                 self._active_response = None
@@ -1163,21 +899,6 @@ class GoogleInteractionsClient(BaseLLMClient):
             elif response is not None:
                 with contextlib.suppress(Exception):
                     response.close()
-
-    def _parse_non_stream_response(self, response: Any) -> dict[str, Any]:
-        if hasattr(response, "read") and callable(response.read):
-            with contextlib.suppress(Exception):
-                response.read()
-        body = response.json()
-        try:
-            parsed_body = parse_interactions_response(body)
-        except CompletionTruncatedError as trunc_err:
-            self.last_usage = trunc_err.usage if isinstance(trunc_err.usage, dict) else None
-            raise
-        self.last_usage = parsed_body.get("usage")
-        if "id" in parsed_body:
-            self._last_interaction_id = parsed_body["id"]
-        return parsed_body
 
     def _try_image_fallback(self, payload: dict[str, Any], response: Any) -> bool:
         """Strip image parts from payload['input'] when visual input is rejected."""
@@ -1227,7 +948,3 @@ class GoogleInteractionsClient(BaseLLMClient):
                 lossless=is_dataset_mode,
             )
         return attempt_payload
-
-
-# Backward-compatible alias
-GeminiClient = GoogleInteractionsClient

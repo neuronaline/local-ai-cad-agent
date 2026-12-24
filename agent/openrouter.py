@@ -10,7 +10,7 @@ import hashlib
 import os
 from typing import Any
 
-from agent.llm_base import ChatCompletionsClient, is_continuation_messages, post_with_cancel
+from agent.llm_base import ChatCompletionsClient, is_continuation_messages
 from agent.settings import Settings
 
 
@@ -25,6 +25,7 @@ _EFFORT_REASONING_BUDGETS: dict[str, int] = {
 
 
 class OpenRouterClient(ChatCompletionsClient):
+    _provider = "openrouter"
     # Preserving reasoning blocks is critical for tool use continuity on OpenRouter,
     # specifically for models like Claude and OpenAI reasoning models where multi-turn
     # tool calling requires preserving the reasoning chain across tool responses.
@@ -64,16 +65,6 @@ class OpenRouterClient(ChatCompletionsClient):
     ) -> None:
         if self.session_id:
             payload["session_id"] = hashlib.sha256(self.session_id.encode()).hexdigest()[:64]
-        # Reserved-for-future trace hook: the structured ``cad_review`` evaluator
-        # that historically produced the only known role string was removed
-        # from the tool surface, so ``self.agent_role`` is always ``None``
-        # today. The branch is preserved so a future sub-agent can tag its
-        # ``trace.span_name`` on OpenRouter without changing the cache
-        # prefix; the default ``None`` skips the field entirely.
-        if self.agent_role:
-            trace = payload.setdefault("trace", {})
-            if isinstance(trace, dict):
-                trace.setdefault("span_name", self.agent_role)
         provider_order = self._provider_order()
         if (
             self.settings.openrouter_enable_anthropic_cache
@@ -238,12 +229,3 @@ class OpenRouterClient(ChatCompletionsClient):
         self._apply_provider_payload(payload, messages)
         self._apply_gemini_cache_breakpoint(payload)
         return payload
-
-    def _post(self, payload, headers):
-        return post_with_cancel(
-            url=self._endpoint(),
-            payload=payload,
-            headers=headers,
-            timeout_seconds=self.settings.openrouter_timeout_seconds,
-            stop_event=self.stop_event,
-        )

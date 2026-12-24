@@ -370,8 +370,9 @@ function renderProjectTable(report) {
   if (!tableContainer) return;
   const projects = Array.isArray(report?.projects) ? report.projects : [];
   const deleted = report?.deleted_projects || null;
+  const lessons = report?.lessons || null;
 
-  if (!projects.length && !deleted) {
+  if (!projects.length && !deleted && !lessons) {
     const periodLabel = {
       today: 'today',
       week: 'this week',
@@ -425,6 +426,23 @@ function renderProjectTable(report) {
     `
     : '';
 
+  const lessonCalls = Number(lessons?.calls || 0);
+  const lessonDateLabel = lessons ? formatDate(lessons.last_activity) : '';
+  const lessonsHtml = lessons
+    ? `
+      <tr class="spending-deleted-row">
+        <td class="col-project">
+          <span class="deleted-project-label">Lesson compaction</span>
+          <span class="mobile-row-meta">${lessonCalls.toLocaleString()} ${lessonCalls === 1 ? 'call' : 'calls'} · ${escapeHTML(lessonDateLabel)}</span>
+        </td>
+        <td class="col-num">${renderCostCell(lessons)}</td>
+        <td class="col-num">${renderTokensCell(lessons)}</td>
+        <td class="col-num col-calls">${lessonCalls.toLocaleString()}</td>
+        <td class="col-date" title="${escapeHTML(lessons.last_activity || '')}">${escapeHTML(lessonDateLabel)}</td>
+      </tr>
+    `
+    : '';
+
   const sortHeader = (key, label, cls = '') => {
     const active = sortState.key === key;
     const ariaSort = active ? (sortState.dir === 'asc' ? 'ascending' : 'descending') : 'none';
@@ -445,6 +463,7 @@ function renderProjectTable(report) {
       <tbody>
         ${rowsHtml}
         ${deletedHtml}
+        ${lessonsHtml}
       </tbody>
     </table>
   `;

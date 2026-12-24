@@ -81,16 +81,6 @@ const verificationLabel = document.querySelector('#verification-label');
 const telemetryPopover = document.querySelector('#telemetry-popover');
 const telemetryBody = document.querySelector('#telemetry-body');
 const telemetryClose = document.querySelector('#telemetry-close');
-const hardwarePickerBtn = document.querySelector('#hardware-picker-btn');
-const hardwarePickerLabel = document.querySelector('#hardware-picker-label');
-const hardwareModal = document.querySelector('#hardware-modal');
-const hardwareForm = document.querySelector('#hardware-form');
-const hwPrinter = document.querySelector('#hw-printer');
-const hwFilament = document.querySelector('#hw-filament');
-const hwNozzle = document.querySelector('#hw-nozzle');
-const hwAdditional = document.querySelector('#hw-additional');
-const hardwareModalClose = document.querySelector('#hardware-modal-close');
-const hardwareModalCancel = document.querySelector('#hardware-modal-cancel');
 const imagePreviewModal = document.querySelector('#image-preview-modal');
 const imageModalImg = document.querySelector('#image-modal-img');
 const imageModalTitle = document.querySelector('#image-modal-title');
@@ -110,25 +100,8 @@ const validModelKeys = new Set(availableModels.map(m => m.key));
 
 // ── Models & Reasoning Effort ──
 function getSupportedEffortsForModel(modelKey) {
-  const [provider = '', model = ''] = String(modelKey || '').toLowerCase().split(':');
-  if (provider === 'mimo' || provider === 'xiaomi') {
-    return new Set(['', 'none']);
-  }
-  if (provider === 'gemini' || provider === 'vertex') {
-    const efforts = new Set(['', 'none', 'low', 'medium', 'high']);
-    if (model.includes('2.5') || model.includes('gemini-2')) {
-      efforts.add('minimal');
-      efforts.add('xhigh');
-      efforts.add('max');
-    } else if (model.includes('flash') && !model.includes('gemini-4')) {
-      efforts.add('minimal');
-    }
-    return efforts;
-  }
-  if (provider === 'openai') {
-    return new Set(['', 'none', 'low', 'medium', 'high']);
-  }
-  return VALID_EFFORTS;
+  const efforts = availableModels.find(m => m.key === modelKey)?.efforts;
+  return efforts ? new Set(['', ...efforts]) : VALID_EFFORTS;
 }
 
 function syncEffortOptionsForModel(modelKey) {
@@ -508,6 +481,7 @@ function addMessage(text, type = 'agent', options = {}) {
 
   if (type === 'user') {
     item.classList.add('user-message');
+    if (options.historyIndex !== undefined) item.dataset.historyIndex = options.historyIndex;
     const meta = document.createElement('div');
     meta.className = 'message-meta user-meta';
     meta.innerHTML = `
@@ -557,7 +531,7 @@ function addMessage(text, type = 'agent', options = {}) {
     textNode.textContent = text || '';
     errorBody.appendChild(textNode);
 
-    if (options.retryable !== false) {
+    if (options.retryable === true) {
       const actions = document.createElement('div');
       actions.className = 'error-actions';
       const retryBtn = document.createElement('button');
@@ -831,7 +805,7 @@ function renderToolBubbleContent(bubble, item) {
   const iconEl = document.createElement('span');
   iconEl.className = `tool-status-icon ${iconClass}`;
   iconEl.setAttribute('aria-hidden', 'true');
-  iconEl.title = item.displayState || activityLabel(status);
+  iconEl.title = activityLabel(status);
   iconEl.textContent = iconChar;
 
   const titleEl = document.createElement('span');
@@ -848,7 +822,7 @@ function renderToolBubbleContent(bubble, item) {
   metaEl.textContent = metaText;
   if (metaText) metaEl.title = metaText;
 
-  const isQuietCompleted = (status === 'completed' || status === 'pass') && !item.displayState;
+  const isQuietCompleted = status === 'completed' || status === 'pass';
   const chevronEl = document.createElement('span');
   chevronEl.className = 'tool-bubble-chevron';
   chevronEl.setAttribute('aria-hidden', 'true');
@@ -862,7 +836,7 @@ function renderToolBubbleContent(bubble, item) {
   } else {
     const stateEl = document.createElement('span');
     stateEl.className = 'tool-bubble-state';
-    stateEl.textContent = item.displayState || activityLabel(status);
+    stateEl.textContent = activityLabel(status);
     summary.append(iconEl, titleEl, badgeEl, metaEl, stateEl, chevronEl);
   }
   populateToolBubbleBody(body, item);
@@ -916,25 +890,6 @@ function addToolMessage(data, { target = feed } = {}) {
   renderToolBubbleContent(bubble, item);
   if (container === feed) scrollFeedToBottom();
   return bubble;
-}
-
-function refreshLatestToolRow(tool, updates = {}) {
-  const items = [...activityItems.values()];
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    if (item.tool !== tool) continue;
-
-    if (updates.state) item.displayState = updates.state;
-    if (updates.status) item.status = updates.status;
-    if (Object.prototype.hasOwnProperty.call(updates, 'result')) item.result = updates.result;
-
-    const bubble = feed?.querySelector(`.tool-bubble[data-call-id="${CSS.escape(item.callId)}"]`);
-    if (bubble) {
-      renderToolBubbleContent(bubble, item);
-    }
-    return bubble;
-  }
-  return null;
 }
 
 function markActivityRecovered(terminalStatus = 'completed') {
@@ -1445,7 +1400,7 @@ function getOrCreateRunCard(runId, { target = feed, messageId = null } = {}) {
 
 function applyCardRender(card) {
   if (!card) return;
-  card._lastRenderTime = performance.now();
+  const started = performance.now();
   renderAgentContent(card, card._rawText || '');
   if (card._rawReasoning) {
     const isThinking = card.dataset.state === 'thinking';
@@ -1461,6 +1416,8 @@ function applyCardRender(card) {
     }
   }
   scrollFeedToBottom();
+  card._lastRenderTime = performance.now();
+  card._lastRenderCost = card._lastRenderTime - started;
 }
 
 function scheduleStreamingRender(card) {
@@ -1468,7 +1425,9 @@ function scheduleStreamingRender(card) {
   if (renderThrottleTimer) return;
   const now = performance.now();
   const elapsed = now - (card._lastRenderTime || 0);
-  const delay = Math.max(0, STREAMING_RENDER_THROTTLE_MS - elapsed);
+  // The whole text is drawn again each time, so a long one is drawn less often.
+  const interval = Math.max(STREAMING_RENDER_THROTTLE_MS, (card._lastRenderCost || 0) * 8);
+  const delay = Math.max(0, interval - elapsed);
   renderThrottleTimer = setTimeout(() => {
     renderThrottleTimer = null;
     const target = pendingRenderCard;
@@ -1636,21 +1595,21 @@ function setThinking(active) {
 }
 
 // ── Network & Chat Requests ──
-let lastUserSubmission = null;
+// Messages the server has not accepted (yet), by message ID. Retry sends them again.
+const unsentSubmissions = new Map();
 let selectedFiles = [];
 
-async function sendChatRequest({ text, files = [] }) {
+async function sendChatRequest({ text, files = [], messageId }) {
   activeRunningTools.clear();
   startNewTurnUsageBucket();
   finalizeAllActiveCards();
   setThinking(true);
   scrollFeedToBottom(true);
 
-  const idempotencyKey = generateUUID();
   const body = new FormData();
   body.append('project', currentProject);
   body.append('message', text);
-  body.append('idempotency_key', idempotencyKey);
+  body.append('message_id', messageId);
   body.append('reasoning_effort', getActiveReasoningEffort());
   body.append('model_key', getActiveModelKey());
   body.append('client_id', TAB_CLIENT_ID);
@@ -1659,8 +1618,8 @@ async function sendChatRequest({ text, files = [] }) {
   }
   const response = await api('/api/chat', { method: 'POST', body });
   if (response.duplicate) {
-    finalizeAllActiveCards();
-    setThinking(false);
+    // The first attempt did arrive and may still be running.
+    await syncWithStream();
     return response;
   }
   if (response.attachments?.length) {
@@ -1674,29 +1633,63 @@ async function sendChatRequest({ text, files = [] }) {
   return response;
 }
 
-function pruneFeedAfterUserMessage(userIndex = -1) {
-  const allUserMessages = Array.from(feed?.querySelectorAll('.message.user') || []);
-  if (!allUserMessages.length) return;
-  const targetIdx = (typeof userIndex === 'number' && userIndex >= 0 && userIndex < allUserMessages.length)
-    ? userIndex
-    : allUserMessages.length - 1;
-  const targetUserEl = allUserMessages[targetIdx];
-  if (!targetUserEl) return;
+async function sendSubmission(submission) {
+  const { id, text, files, bubble } = submission;
+  unsentSubmissions.set(id, submission);
+  submission.errorCard = null;
+  try {
+    await sendChatRequest({ text, files, messageId: id });
+    unsentSubmissions.delete(id);
+    delete bubble.dataset.unsent;
+  } catch (error) {
+    finalizeAllActiveCards();
+    bubble.dataset.unsent = 'true';
+    submission.errorCard = addMessage(error.message, 'error', {
+      retryable: true,
+      retryContext: { messageId: id },
+    });
+    setThinking(false);
+    loadCurrentState().catch(() => {});
+  }
+}
 
-  let sibling = targetUserEl.nextElementSibling;
+// Unsent messages are not part of the conversation, so they stay.
+function pruneFeedAfterUserMessage(bubble) {
+  let sibling = bubble?.nextElementSibling;
   while (sibling) {
     const next = sibling.nextElementSibling;
-    if (sibling.classList.contains('tool-bubble') && sibling.dataset.callId) {
-      activityItems.delete(sibling.dataset.callId);
-      activeRunningTools.delete(sibling.dataset.callId);
+    if (!sibling.dataset.unsent) {
+      if (sibling.classList.contains('tool-bubble') && sibling.dataset.callId) {
+        activityItems.delete(sibling.dataset.callId);
+        activeRunningTools.delete(sibling.dataset.callId);
+      }
+      sibling.remove();
     }
-    sibling.remove();
     sibling = next;
   }
 }
 
+function sentUserBubbles() {
+  return Array.from(feed?.querySelectorAll('.message.user:not([data-unsent])') || []);
+}
+
+// ``context`` names a user turn by ``messageId`` or ``historyIndex``; without it the last one is meant.
 async function handleRetry(errorElement = null, context = null, triggerBtn = null) {
   if (!currentProject || isAgentActive()) return;
+  const unsent = unsentSubmissions.get(context?.messageId);
+  const bubbles = sentUserBubbles();
+  const target = context
+    ? bubbles.find(el => (context.messageId
+      ? el.dataset.messageId === context.messageId
+      : el.dataset.historyIndex === context.historyIndex))
+    : bubbles.at(-1);
+  const later = !unsent && target ? bubbles.length - 1 - bubbles.indexOf(target) : 0;
+  if (later && !window.confirm(
+    'Retrying this message deletes everything after it: '
+    + (later === 1 ? '1 later message and its answer' : `${later} later messages and their answers`)
+    + '. The model itself is not rolled back. Continue?'
+  )) return;
+
   const retryBtn = triggerBtn || errorElement?.querySelector('.error-retry-btn') || document.querySelector('.message-retry-btn');
   if (retryBtn) {
     retryBtn.disabled = true;
@@ -1706,19 +1699,14 @@ async function handleRetry(errorElement = null, context = null, triggerBtn = nul
     if (errorElement) errorElement.remove();
     feed?.querySelectorAll('.message.error').forEach(el => el.remove());
 
-    if (context?.clientSubmission) {
-      const sub = context.clientSubmission;
-      if (sub.project && sub.project !== currentProject) {
-        throw new Error('Cannot retry prompt for a different project.');
-      }
-      await sendChatRequest({ text: sub.text, files: sub.files });
+    if (unsent) {
+      feed.appendChild(unsent.bubble);   // it now becomes the latest turn
+      await sendSubmission(unsent);
       return;
     }
 
-    const userIndex = (context && typeof context.userIndex === 'number' && context.userIndex >= 0)
-      ? context.userIndex
-      : -1;
-    pruneFeedAfterUserMessage(userIndex);
+    const userIndex = bubbles.indexOf(target);
+    pruneFeedAfterUserMessage(target);
     contextState.used = null;
     rewindUsageBucketsToUserIndex(userIndex);
     activeRunningTools.clear();
@@ -1732,8 +1720,11 @@ async function handleRetry(errorElement = null, context = null, triggerBtn = nul
       model_key: getActiveModelKey(),
       client_id: TAB_CLIENT_ID,
     };
-    if (userIndex >= 0) {
-      retryPayload.user_index = userIndex;
+    const { messageId, historyIndex } = target?.dataset ?? context ?? {};
+    if (messageId) {
+      retryPayload.message_id = messageId;
+    } else if (historyIndex !== undefined) {
+      retryPayload.user_index = Number(historyIndex);
     }
 
     const response = await api('/api/chat/retry', {
@@ -1750,6 +1741,8 @@ async function handleRetry(errorElement = null, context = null, triggerBtn = nul
   } catch (error) {
     finalizeAllActiveCards();
     setThinking(false);
+    // Messages removed from the screen may still be in the log.
+    await syncWithStream().catch(() => {});
     addMessage(`Retry failed: ${error.message}`, 'error', {retryable: true, retryContext: context});
   } finally {
     if (retryBtn) {
@@ -1853,10 +1846,7 @@ async function loadCurrentState() {
   const data = await api(`/api/projects/${encodeURIComponent(currentProject)}/state`);
   if (data.status === 'waiting_for_user') {
     setThinking(false);
-    const q = data.question || {};
-    if (!questionArea.querySelector('.question-form')) {
-      showQuestion({project: currentProject, ...q});
-    }
+    showQuestion({project: currentProject, ...(data.question || {})});
   } else {
     if (questionArea.querySelector('.question-form')) clearQuestionArea();
     if (data.status === 'running') {
@@ -1889,7 +1879,6 @@ async function loadHistory(projectName) {
     const data = await api(`/api/projects/${encodeURIComponent(projectName)}/history`);
     clearActivity({ resetUsage: true });
     target.replaceChildren();
-    clearQuestionArea();
     let renderedAny = false;
 
     let accumulatedReasoning = '';
@@ -1901,14 +1890,17 @@ async function loadHistory(projectName) {
       }
     };
 
-    for (const evt of data.events) {
+    const lastUserIndex = data.events.findLastIndex(e => e.role === 'user');
+    let userCount = 0;
+    for (const [i, evt] of data.events.entries()) {
       const role = evt.role || '';
       if (role === 'user') {
         flushAccumulatedReasoning();
         startNewTurnUsageBucket();
         const userImages = extractHistoryImages(evt.content);
         const text = normalizeHistoryContent(evt.content);
-        addMessage(text, 'user', { target, images: userImages });
+        // Old records have no ID; their position in the log identifies them instead.
+        addMessage(text, 'user', { target, images: userImages, messageId: evt.id, historyIndex: userCount++ });
         renderedAny = true;
       } else if (role === 'assistant' || role === 'agent') {
         const { text, reasoning } = normalizeAgentTurn(evt);
@@ -1934,7 +1926,13 @@ async function loadHistory(projectName) {
         if (bubble) renderedAny = true;
       } else if (evt.type === 'agent_error') {
         flushAccumulatedReasoning();
-        addMessage(evt.data?.message || evt.content || 'Agent error.', 'error', { target });
+        // Retry repeats the last turn, so older failures must not offer it.
+        const retryable = Boolean(evt.data?.run_id) && i > lastUserIndex;
+        addMessage(evt.data?.message || evt.content || 'Agent error.', 'error', { target, retryable });
+        renderedAny = true;
+      } else if (evt.type === 'llm_fallback') {
+        // Shown even with info messages off: another model answered.
+        addMessage(evt.data?.message || '', 'info', { target });
         renderedAny = true;
       } else if (evt.type === 'agent_usage') {
         updateUsagePill(evt.data);
@@ -1945,6 +1943,16 @@ async function loadHistory(projectName) {
       }
     }
     flushAccumulatedReasoning();
+    const storedIds = new Set(data.events.map(e => e.id));
+    for (const [id, unsent] of unsentSubmissions) {
+      if (storedIds.has(id)) {
+        unsentSubmissions.delete(id);   // it did arrive; only the response was lost
+      } else {
+        target.appendChild(unsent.bubble);
+        if (unsent.errorCard) target.appendChild(unsent.errorCard);
+        renderedAny = true;
+      }
+    }
     if (data.spending) {
       renderProjectCostBadge(data.spending);
     }
@@ -2209,13 +2217,13 @@ async function executeSensesCommand(argsText) {
     if (sub === 'delete' || sub === 'rm' || sub === 'remove') {
       const rawId = String(parts[1] || '').replace(/^#/, '');
       if (parts.length !== 2 || !/^\d+$/.test(rawId)) {
-        addMessage('Usage: `/senses delete <id>` (run `/senses list` to see IDs).', 'error', { retryable: false });
+        addMessage('Usage: `/senses delete <id>` (run `/senses list` to see IDs).', 'error');
         scrollFeedToBottom(true);
         return;
       }
       const id = Number(rawId);
       if (!Number.isSafeInteger(id) || id < 1) {
-        addMessage('Usage: `/senses delete <id>` (run `/senses list` to see IDs).', 'error', { retryable: false });
+        addMessage('Usage: `/senses delete <id>` (run `/senses list` to see IDs).', 'error');
         scrollFeedToBottom(true);
         return;
       }
@@ -2243,11 +2251,10 @@ async function executeSensesCommand(argsText) {
     addMessage(
       'Unknown `/senses` subcommand. Use `/senses list`, `/senses compact`, `/senses delete <id>`, or `/senses clear`.',
       'error',
-      { retryable: false },
     );
     scrollFeedToBottom(true);
   } catch (error) {
-    addMessage(error.message, 'error', { retryable: false });
+    addMessage(error.message, 'error');
     scrollFeedToBottom(true);
   }
 }
@@ -2307,11 +2314,10 @@ async function executeMalfunctionsCommand(argsText) {
     addMessage(
       'Unknown `/malfunctions` subcommand. Use `/malfunctions list`, `/malfunctions export-md`, or `/malfunctions clear`.',
       'error',
-      { retryable: false },
     );
     scrollFeedToBottom(true);
   } catch (error) {
-    addMessage(error.message, 'error', { retryable: false });
+    addMessage(error.message, 'error');
     scrollFeedToBottom(true);
   }
 }
@@ -2364,7 +2370,7 @@ message?.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    chatForm.dispatchEvent(new Event('submit'));
+    chatForm.dispatchEvent(new Event('submit', {cancelable: true}));
   }
 });
 
@@ -2399,7 +2405,8 @@ chatForm?.addEventListener('submit', async event => {
     alt: file.name,
   }));
   try {
-    addMessage(text, 'user', { images: imagePayload });
+    const messageId = generateUUID();
+    const bubble = addMessage(text, 'user', { images: imagePayload, messageId });
     message.value = '';
     autoResizeMessage();
     let promptText = text;
@@ -2414,24 +2421,9 @@ chatForm?.addEventListener('submit', async event => {
         promptText += `\n\nAlso, please pay special attention to: ${extraInstructions}`;
       }
     }
-    const currentFiles = [...selectedFiles];
-    lastUserSubmission = {
-      project: currentProject,
-      text: promptText,
-      originalText: text,
-      files: currentFiles,
-      images: imagePayload,
-    };
-    await sendChatRequest({ text: promptText, files: currentFiles });
-    clearAttachments();
-  } catch (error) {
-    finalizeAllActiveCards();
-    addMessage(error.message, 'error', {
-      retryable: true,
-      retryContext: { clientSubmission: lastUserSubmission },
-    });
-    setThinking(false);
-    loadCurrentState().catch(() => {});
+    const submission = { id: messageId, text: promptText, files: [...selectedFiles], bubble };
+    clearAttachments(); // Retry sends the files of the submission
+    await sendSubmission(submission);
   } finally {
     if (!isQuestionPending) {
       if (sendToggle) sendToggle.disabled = false;
@@ -2463,7 +2455,7 @@ sendToggle?.addEventListener('click', async () => {
     }
     return;
   }
-  chatForm.dispatchEvent(new Event('submit'));
+  chatForm.dispatchEvent(new Event('submit', {cancelable: true}));
 });
 
 // ── Attachments & Clipboard ──
@@ -2618,6 +2610,7 @@ downloadModelBtn?.addEventListener('click', async () => {
     triggerBlobDownload(blob, `${currentProject}.${format}`);
   } catch (error) {
     addMessage(`Export failed: ${error.message}`, 'error');
+    scrollFeedToBottom(true);
   } finally {
     downloadModelBtn.disabled = !previewProject;
   }
@@ -2732,10 +2725,6 @@ function clearQuestionArea() {
 }
 
 function showQuestion(question) {
-  clearQuestionArea();
-  setComposerBlockedForQuestion(true);
-  const form = document.createElement('form');
-  form.className = 'question-form';
   const fields = [];
   if (question.questions?.length) {
     question.questions.forEach((q, index) => {
@@ -2751,6 +2740,18 @@ function showQuestion(question) {
   } else if (question.question) {
     fields.push({ id: 'answer', label: question.question, options: question.options || [], type: question.input_type || 'text' });
   }
+
+  // A re-sync must not wipe what the user already typed into this very question.
+  const signature = JSON.stringify(fields);
+  if (questionArea?.querySelector('.question-form')?.dataset.signature === signature) {
+    setComposerBlockedForQuestion(true);
+    return;
+  }
+  clearQuestionArea();
+  setComposerBlockedForQuestion(true);
+  const form = document.createElement('form');
+  form.className = 'question-form';
+  form.dataset.signature = signature;
 
   for (const field of fields) {
     const cardEl = document.createElement('div');
@@ -2808,10 +2809,11 @@ function showQuestion(question) {
       cardEl.appendChild(optionsGrid);
     } else if (field.type === 'number') {
       const numInput = document.createElement('input');
-      numInput.type = 'number';
+      // Not type="number": the answer may carry a unit.
+      numInput.type = 'text';
+      numInput.inputMode = 'decimal';
       numInput.name = field.id;
       numInput.className = 'question-input';
-      numInput.step = 'any';
       if (field.required) numInput.required = true;
       cardEl.appendChild(numInput);
     } else if (field.type === 'textarea') {
@@ -2840,7 +2842,6 @@ function showQuestion(question) {
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const answers = {};
-    const answerLines = ['User answers:'];
     for (const field of fields) {
       const el = form.elements.namedItem(field.id);
       if (el) {
@@ -2849,25 +2850,17 @@ function showQuestion(question) {
           try { val = JSON.parse(val || '[]'); } catch { val = []; }
         }
         answers[field.id] = val;
-        if (val !== undefined && val !== '') {
-          const displayVal = Array.isArray(val) ? val.join(', ') : val;
-          answerLines.push(`- ${field.label}: ${displayVal}`);
-        }
       }
     }
     submit.disabled = true;
     try {
+      // The ``user_message`` event shows the answer, in this tab too (no ``client_id``): it comes
+      // before the events of the resumed run, which may arrive before this response.
       await api('/api/questions/answer', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ project: currentProject, answers, client_id: TAB_CLIENT_ID }),
+        body: JSON.stringify({ project: currentProject, answers }),
       });
-      clearQuestionArea();
-      finalizeAllActiveCards();
-      startNewTurnUsageBucket();
-      addMessage(answerLines.join('\n'), 'user');
-      getOrCreateRunCard(null, { optimistic: true });
-      setThinking(true);
     } catch (error) {
       addMessage(error.message, 'error');
       submit.disabled = false;
@@ -2877,20 +2870,64 @@ function showQuestion(question) {
 }
 
 // ── SSE Stream ──
+const STREAM_CONNECT_TIMEOUT_MS = 3000;
 let streamClient = null;
 let streamHadError = false;
+let handleStreamEvent = () => {}; // set by connectStream()
+let eventBuffer = null;           // not null: a synchronisation is running
+let runningSync = null;
+
+// These are part of the history snapshot. Replaying them would show them twice.
+const SNAPSHOT_EVENTS = new Set([
+  'agent_stream_end', 'agent_message', 'tool_status', 'agent_error', 'agent_usage',
+  'llm_fallback', 'conversation_reset', 'stream_reset',
+]);
+const isStreamedText = name => name === 'agent_stream_reset' || name.endsWith('_delta');
+
+// The state call owns the question form, so it runs after the history call has rebuilt the feed.
+async function syncProjectState() {
+  await loadHistory(currentProject);
+  await loadCurrentState();
+}
+
+// Loads the state while live events are collected, then applies the collected ones.
+function syncWithStream() {
+  if (eventBuffer) eventBuffer.push(['stream_reset', {}]); // the running synchronisation loads once more
+  else runningSync = synchronise();
+  return runningSync;
+}
+
+async function synchronise() {
+  eventBuffer = [];
+  try {
+    await syncProjectState();
+    for (let round = 0; round < 3; round++) {
+      const last = eventBuffer.findLastIndex(([name]) => SNAPSHOT_EVENTS.has(name));
+      if (last < 0) break;
+      // The snapshot loaded next contains these events and the text that led to them.
+      eventBuffer = eventBuffer.filter(
+        ([name], i) => i > last || !(SNAPSHOT_EVENTS.has(name) || isStreamedText(name))
+      );
+      await syncProjectState();
+    }
+  } finally {
+    const collected = eventBuffer;
+    eventBuffer = null;
+    for (const [name, data] of collected) handleStreamEvent(name, data);
+  }
+}
 
 async function syncAfterStreamReset() {
   if (!currentProject) return;
   await Promise.all([
-    loadHistory(currentProject),
-    loadCurrentState(),
+    syncWithStream(),
     syncCurrentPreview(),
   ]);
 }
 
 function applyConversationReset(contextSnapshot = null) {
   flushStreamingRender();
+  unsentSubmissions.clear();
   activeRunCard = null;
   feed?.replaceChildren();
   clearQuestionArea();
@@ -2912,8 +2949,20 @@ function connectStream() {
     streamClient = null;
   }
   const status = document.querySelector('#connection-status');
+  let opened = false;
+  let resolveConnected;
+  const connected = new Promise(resolve => {
+    resolveConnected = resolve;
+    setTimeout(() => {
+      // The page loads without a connection and synchronises again once one opens.
+      if (!opened) streamHadError = true;
+      resolve();
+    }, STREAM_CONNECT_TIMEOUT_MS);
+  });
 
   const onOpen = () => {
+    opened = true;
+    resolveConnected();
     if (status) {
       status.classList.add('connected');
       status.setAttribute('aria-label', 'Connected');
@@ -2933,6 +2982,11 @@ function connectStream() {
   };
 
   const onEvent = (eventName, data) => {
+    if (eventBuffer) eventBuffer.push([eventName, data]);
+    else handleStreamEvent(eventName, data);
+  };
+
+  handleStreamEvent = (eventName, data) => {
     if (eventName === 'stream_reset') {
       syncAfterStreamReset().catch(err => console.error('stream_reset sync failed', err));
       return;
@@ -2975,7 +3029,7 @@ function connectStream() {
         if (card && card.dataset.state !== 'done' && card.dataset.state !== 'error' && card.dataset.state !== 'stopped') {
           setCardState(card, 'working', data.message || 'Working');
         }
-      } else if (['stopped', 'failed', 'completed', 'waiting_for_user'].includes(data.status)) {
+      } else if (['stopped', 'failed', 'completed', 'waiting_for_user', 'idle'].includes(data.status)) {
         setThinking(false);
         if (data.status === 'stopped' && card) setCardState(card, 'stopped', 'Stopped');
         else if (data.status === 'failed' && card) setCardState(card, 'error', 'Failed');
@@ -3100,16 +3154,6 @@ function connectStream() {
       }
       if (isRevisionsDrawerOpen()) loadRevisions();
     },
-    screenshot_updated: data => {
-      if (data.project !== currentProject) return;
-      const cacheLabel = data.cache_hit ? 'Cache hit' : 'Re-rendered';
-      refreshLatestToolRow('cad_screenshot', { state: cacheLabel });
-    },
-    review_updated: data => {
-      if (data.project !== currentProject) return;
-      const verdict = activityLabel(data.status || 'inconclusive');
-      refreshLatestToolRow('cad_review', { state: verdict });
-    },
     agent_error: data => {
       if (data.project !== currentProject) return;
       const runId = data.run_id || data.message_id;
@@ -3120,7 +3164,8 @@ function connectStream() {
       }
       finalizeAllActiveCards();
       markActivityRecovered('error');
-      addMessage(data.message || 'Agent error.', 'error', {retryable: true});
+      // Only an agent run sends a run_id; other failures have nothing to retry.
+      addMessage(data.message || 'Agent error.', 'error', {retryable: Boolean(data.run_id)});
       setThinking(false);
     },
     agent_stopped: data => {
@@ -3138,6 +3183,11 @@ function connectStream() {
     export_ready: async data => {
       if (data.project !== currentProject) return;
       if (data.format === '3mf') {
+        if (data.sender !== TAB_CLIENT_ID) {
+          addMessage('The 3MF file is ready. Download it from the Export menu.', 'info');
+          scrollFeedToBottom();
+          return;
+        }
         try {
           const res = await fetch(`/api/projects/${encodeURIComponent(currentProject)}/export?format=3mf`);
           if (!res.ok) {
@@ -3166,10 +3216,12 @@ function connectStream() {
       if (data.is_answer) {
         clearQuestionArea();
       }
+      // The loaded history may already contain the message.
+      if (data.message_id && feed.querySelector(`.message.user[data-message-id="${CSS.escape(data.message_id)}"]`)) return;
       startNewTurnUsageBucket();
       // Attachment thumbnails are not mirrored (no URL exists for run inputs);
       // History renders them from the persisted turn.
-      addMessage(data.message || '', 'user');
+      addMessage(data.message || '', 'user', { messageId: data.message_id });
       getOrCreateRunCard(null, { optimistic: true });
       setThinking(true);
       scrollFeedToBottom();
@@ -3190,21 +3242,10 @@ function connectStream() {
         }, 2000);
       }
     },
-    settings_updated: data => {
-      if (data?.hardware) {
-        currentHardware = {
-          printer: data.hardware.printer || '',
-          nozzle: data.hardware.nozzle || '',
-          filament: data.hardware.filament || 'PLA',
-          additional_info: data.hardware.additional_info || '',
-        };
-        try { localStorage.setItem(HW_STORAGE_KEY, JSON.stringify(currentHardware)); } catch {}
-        if (hwPrinter) hwPrinter.value = currentHardware.printer;
-        setFilamentSelectValue(currentHardware.filament);
-        if (hwNozzle) hwNozzle.value = currentHardware.nozzle || '0.4mm';
-        if (hwAdditional) hwAdditional.value = currentHardware.additional_info;
-        updateHardwarePickerLabel();
-      }
+    llm_fallback: data => {
+      if (data.project !== currentProject) return;
+      addMessage(data.message, 'info');
+      scrollFeedToBottom();
     },
     reflection_notice: data => {
       if (data?.project && data.project !== currentProject) return;
@@ -3215,13 +3256,14 @@ function connectStream() {
     },
   };
 
-  // Connect only after ``handlers`` is initialised: ``onEvent`` reads it.
+  // Connect only after ``handlers`` is initialised: ``handleStreamEvent`` reads it.
   streamClient = window.connectSharedStream({
     project: currentProject,
     onEvent,
     onOpen,
     onError,
   });
+  return connected;
 }
 
 // ── Global Event Delegation ──
@@ -3264,14 +3306,8 @@ document.addEventListener('click', async event => {
     if (isAgentActive()) return;
     const messageEl = messageRetryBtn.closest('.message');
     if (!messageEl) return;
-    messageRetryBtn.disabled = true;
-    messageRetryBtn.classList.add('retrying');
-
-    const allUserMessages = Array.from(feed?.querySelectorAll('.message.user') || []);
-    const userIndex = allUserMessages.indexOf(messageEl);
-
-    pruneFeedAfterUserMessage(userIndex);
-    await handleRetry(null, { userIndex }, messageRetryBtn);
+    const { messageId, historyIndex } = messageEl.dataset;
+    await handleRetry(null, { messageId, historyIndex }, messageRetryBtn);
     return;
   }
 
@@ -3320,10 +3356,6 @@ window.addEventListener('keydown', (event) => {
     }
     if (imagePreviewModal && !imagePreviewModal.hidden) {
       closeImageModal();
-      return;
-    }
-    if (hardwareModal && !hardwareModal.hidden) {
-      closeHardwareModal();
       return;
     }
     if (isRevisionInspectOpen()) {
@@ -3637,123 +3669,11 @@ telemetryClose?.addEventListener('click', () => {
   if (telemetryPopover) telemetryPopover.hidden = true;
 });
 
-// ── Hardware & Filament Preferences ──
-// Server settings are in-memory; localStorage keeps the user's last saved
-// choice so it can be re-applied after a server restart.
-const HW_STORAGE_KEY = 'cad_hw_prefs';
-let currentHardware = {
-  printer: appConfig.userPreferences?.printer || '',
-  nozzle: appConfig.userPreferences?.nozzle || '',
-  filament: appConfig.userPreferences?.filament ?? 'PLA',
-  additional_info: appConfig.userPreferences?.additional_info || '',
-};
-
-async function saveHardware(prefs) {
-  currentHardware = await api('/api/settings/hardware', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(prefs),
-  });
-  try { localStorage.setItem(HW_STORAGE_KEY, JSON.stringify(currentHardware)); } catch {}
-  updateHardwarePickerLabel();
-  if (currentProject) {
-    syncCurrentPreview().catch(() => {});
-  }
-}
-
-function restoreSavedHardware() {
-  let stored = null;
-  try { stored = JSON.parse(localStorage.getItem(HW_STORAGE_KEY) || 'null'); } catch {}
-  if (stored && Object.keys(currentHardware).some(k => (stored[k] ?? '') !== currentHardware[k])) {
-    saveHardware(stored).catch(() => {});
-  }
-}
-
-function updateHardwarePickerLabel() {
-  if (!hardwarePickerLabel) return;
-  const parts = [];
-  if (currentHardware.filament) {
-    const mat = String(currentHardware.filament).trim().split(/[\s(]/)[0];
-    if (mat) parts.push(mat);
-  }
-  if (currentHardware.nozzle) {
-    const rawNozzle = String(currentHardware.nozzle).trim();
-    const match = rawNozzle.match(/\d+(?:\.\d+)?\s*mm/i);
-    const noz = match ? match[0].replace(/\s+/g, '') : rawNozzle.split(/[\s(]/)[0];
-    if (noz) parts.push(noz);
-  }
-  hardwarePickerLabel.textContent = parts.length > 0 ? parts.join(' · ') : 'FDM Profile';
-  if (hardwarePickerBtn) {
-    const specs = [currentHardware.filament, currentHardware.nozzle].filter(Boolean).join(', ');
-    const titleParts = [];
-    if (currentHardware.printer) titleParts.push(currentHardware.printer);
-    if (specs) titleParts.push(`(${specs})`);
-    if (currentHardware.additional_info) titleParts.push(`— ${currentHardware.additional_info}`);
-    hardwarePickerBtn.title = titleParts.length > 0 ? titleParts.join(' ') : 'Printer & Filament Preferences';
-  }
-}
-
-function setFilamentSelectValue(value) {
-  if (!hwFilament) return;
-  const filVal = value || 'PLA';
-  const hasOpt = Array.from(hwFilament.options).some(opt => opt.value === filVal);
-  if (!hasOpt && filVal) {
-    const customOpt = document.createElement('option');
-    customOpt.value = filVal;
-    customOpt.textContent = filVal;
-    hwFilament.appendChild(customOpt);
-  }
-  hwFilament.value = filVal;
-}
-
-function openHardwareModal() {
-  if (!hardwareModal) return;
-  if (hwPrinter) hwPrinter.value = currentHardware.printer;
-  setFilamentSelectValue(currentHardware.filament);
-  if (hwNozzle) hwNozzle.value = currentHardware.nozzle || '0.4mm';
-  if (hwAdditional) hwAdditional.value = currentHardware.additional_info || '';
-  hardwareModal.hidden = false;
-  hardwareModal.setAttribute('aria-hidden', 'false');
-  hwPrinter?.focus();
-}
-
-function closeHardwareModal() {
-  if (!hardwareModal) return;
-  hardwareModal.hidden = true;
-  hardwareModal.setAttribute('aria-hidden', 'true');
-}
-
-hardwarePickerBtn?.addEventListener('click', openHardwareModal);
-hardwareModalClose?.addEventListener('click', closeHardwareModal);
-hardwareModalCancel?.addEventListener('click', closeHardwareModal);
-hardwareModal?.addEventListener('click', (e) => {
-  if (e.target === hardwareModal) closeHardwareModal();
-});
-
-hardwareForm?.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const updated = {
-    printer: hwPrinter?.value?.trim() || '',
-    filament: hwFilament?.value?.trim() || 'PLA',
-    nozzle: hwNozzle?.value?.trim() || '0.4mm',
-    additional_info: hwAdditional?.value?.trim() || '',
-  };
-  try {
-    await saveHardware(updated);
-    closeHardwareModal();
-    flashButtonFeedback(hardwarePickerBtn, 'Saved!', { duration: 1000 });
-  } catch (err) {
-    addMessage(`Failed to update hardware preferences: ${err.message}`, 'error');
-  }
-});
-
 // ── Application Initialization ──
 (async function init() {
   registerOpenScadHighlight();
   autoResizeMessage();
   initModelAndEffort();
-  updateHardwarePickerLabel();
-  restoreSavedHardware();
   checkPreflight();
   renderProjectCostBadge(appConfig.projectSpending);
 
@@ -3768,18 +3688,18 @@ hardwareForm?.addEventListener('submit', async (e) => {
     getProject: () => currentProject,
     onRestoreSuccess: async () => {
       await syncCurrentPreview();
-      await loadModelCode();
+      await loadModelCode({ force: true });
     },
     addMessage,
   });
 
   if (!currentProject) return;
 
+  // Subscribe first: what happens while the page loads must not be lost.
+  await connectStream();
   await Promise.all([
-    loadHistory(currentProject),
-    loadCurrentState(),
+    syncWithStream(),
     syncCurrentPreview(),
     loadModelCode(),
   ]);
-  connectStream();
 })();

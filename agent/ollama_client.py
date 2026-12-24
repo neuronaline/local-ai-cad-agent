@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from agent.llm_base import ChatCompletionsClient, post_with_cancel
+from agent.llm_base import ChatCompletionsClient
 from agent.settings import Settings
 
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
@@ -16,6 +16,7 @@ API_KEY_ENV = "OLLAMA_API_KEY"
 
 
 class OllamaClient(ChatCompletionsClient):
+    _provider = "ollama"
     requires_api_key = False
 
     def __init__(self, settings: Settings) -> None:
@@ -63,12 +64,3 @@ class OllamaClient(ChatCompletionsClient):
                 payload["reasoning_effort"] = self.settings.ollama_reasoning_effort
                 payload["think"] = True
         return payload
-
-    def _post(self, payload, headers):
-        return post_with_cancel(
-            url=self._endpoint(),
-            payload=payload,
-            headers=headers,
-            timeout_seconds=self.settings.ollama_timeout_seconds,
-            stop_event=self.stop_event,
-        )

@@ -247,9 +247,6 @@ class GCloudAuthManager:
             "in config.yaml or set your default project via 'gcloud config set project <PROJECT_ID>'."
         )
 
-    # Alias for get_project
-    get_project_id = get_project
-
     def get_location(self, configured_location: str | None = None) -> str:
         """Resolve the Google Cloud location / region (defaults to 'us-central1')."""
         if configured_location and configured_location.strip():

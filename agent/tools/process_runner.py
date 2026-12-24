@@ -32,7 +32,15 @@ MAX_OUTPUT_BYTES = 1 * 1024 * 1024  # 1 MB per stream
 # corresponding JSON schema. Centralising the value keeps the runtime cap,
 # the tool class constant, and the schema's ``maximum`` in lock-step so they
 # cannot drift.
-MAX_SANDBOX_TIMEOUT_SECONDS = 120
+OPENSCAD_TIMEOUT_SECONDS = 120
+# The outer limit must end later than the compiler's own, so that its message
+# (which names the heavy operation) gets through. The extra time also covers
+# mesh analysis and rendering after a slow compilation.
+MAX_SANDBOX_TIMEOUT_SECONDS = OPENSCAD_TIMEOUT_SECONDS + 30
+
+
+class BuildQueueTimeout(TimeoutError):
+    """No build slot became free in time, so nothing was run."""
 
 
 class _BuildSlots:
@@ -75,7 +83,7 @@ class _BuildSlots:
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise TimeoutError("Timed out waiting for a free build slot.")
+                        raise BuildQueueTimeout("Timed out waiting for a free build slot.")
                     wait_time = min(wait_time, remaining)
                 self._cond.wait(timeout=wait_time)
             self._active += 1
@@ -245,6 +253,7 @@ def run_sandbox_subprocess(
     lock: threading.Lock,
     process_slot: ProcessSlot,
     timeout_message: str,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, str, int]:
     """Spawn ``argv`` inside bubblewrap and stream stdout/stderr.
 
@@ -258,14 +267,22 @@ def run_sandbox_subprocess(
 
     Returns ``(stdout, stderr, returncode)`` on success.
 
-    Raises :class:`RuntimeError` on subprocess timeout (with
+    Raises :class:`RequestCancelled` when ``stop_event`` is set before the
+    start or ended the subprocess, and :class:`RuntimeError` on timeout (with
     ``timeout_message``) or when stdout/stderr exceeds the memory limit. The
     caller decides how to map a non-zero ``returncode`` to a build failure
     message (each tool surfaces different traceback extraction).
     """
+
+    def raise_if_stopped() -> None:
+        if stop_event is not None and stop_event.is_set():
+            raise RequestCancelled("Stopped by the user.")
+
     process: subprocess.Popen[str] | None = None
     try:
         with lock:
+            # Under the lock: a ``stop()`` that found no process to kill has set the event.
+            raise_if_stopped()
             process = subprocess.Popen(
                 argv,
                 text=True,
@@ -278,7 +295,9 @@ def run_sandbox_subprocess(
         try:
             stdout, stderr = stream_with_limit(process, timeout=timeout_seconds)
         except TimedOut as error:
+            raise_if_stopped()
             raise RuntimeError(timeout_message) from error
+        raise_if_stopped()  # a killed process exits like a broken one
         return stdout, stderr, process.returncode or 0
     finally:
         os.close(seccomp_fd)

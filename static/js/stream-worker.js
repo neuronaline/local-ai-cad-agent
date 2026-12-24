@@ -2,41 +2,10 @@
 // Maintains a single unscoped EventSource connection to /api/stream and routes
 // events to subscribed ports by project scope (no scope = every event).
 
-const KNOWN_EVENTS = [
-  'agent_status',
-  'question',
-  'agent_stream_reset',
-  'agent_reasoning_delta',
-  'agent_content_delta',
-  'agent_tool_delta',
-  'agent_stream_end',
-  'agent_message',
-  'agent_usage',
-  'tool_status',
-  'preview_updated',
-  'revision_updated',
-  'screenshot_updated',
-  'review_updated',
-  'agent_error',
-  'agent_stopped',
-  'export_ready',
-  'conversation_reset',
-  'user_message',
-  'project_created',
-  'project_deleted',
-  'project_renamed',
-  'settings_updated',
-  'reflection_notice',
-  'stream_reset',
-];
+importScripts('/static/js/stream-events.js');
 
-const GLOBAL_EVENTS = new Set([
-  'project_created',
-  'project_deleted',
-  'project_renamed',
-  'settings_updated',
-  'stream_reset',
-]);
+const KNOWN_EVENTS = self.CAD_STREAM_EVENTS;
+const GLOBAL_EVENTS = new Set(self.CAD_GLOBAL_EVENTS);
 
 const ports = new Map(); // port -> { project } (project null = every event)
 let eventSource = null;

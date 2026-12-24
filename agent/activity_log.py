@@ -37,7 +37,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from agent.io import atomic_write_text, utc_now_iso
+from agent.io import read_jsonl, utc_now_iso, write_jsonl
 
 _LOG = logging.getLogger(__name__)
 
@@ -341,10 +341,9 @@ class ActivityLogger:
         if not force and self._writes_since_trim < _TRIM_EVERY:
             return
         try:
-            text = self.log_path.read_text(encoding="utf-8")
+            lines = read_jsonl(self.log_path)
         except OSError:
             return
-        lines = text.splitlines()
         # Keep roughly the second half — coarse trim keeps subsequent
         # operations cheap and preserves the most recent context.
         keep_from = max(1, len(lines) // 2)
@@ -357,7 +356,7 @@ class ActivityLogger:
         # designed to recover from (interrupted trim -> cap exceeded ->
         # next call trims again).
         try:
-            atomic_write_text(self.log_path, "\n".join(kept) + "\n")
+            write_jsonl(self.log_path, kept)
             self._writes_since_trim = 0
         except OSError:
             return

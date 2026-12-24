@@ -25,9 +25,8 @@ from PIL import Image
 
 from agent.io import atomic_write_bytes
 from agent.prompt import TOOL_HINTS
-from agent.review_paths import review_dir
+from agent.review_paths import is_png, review_dir, view_hash
 from agent.revisions import compute_model_sha256
-from agent.tool_results import _is_png, _view_hash
 from agent.tools.cad_scripts.renderer import VIEW_ALIASES
 
 # Canonical eight views from ``renderer.py:VIEWS`` mirrored as a tuple of
@@ -218,7 +217,7 @@ class ImageTool:
             if not isinstance(expected_sha, str) or len(expected_sha) != 64:
                 expected_sha = None
             sheet_path = review_root / "review-sheet.png"
-            if not _is_png(sheet_path, expected_sha):
+            if not is_png(sheet_path, expected_sha):
                 return None
             if isinstance(manifest, dict) and len(manifest.get("views", [])) < len(CANONICAL_VIEW_IDS):
                 return None
@@ -254,14 +253,14 @@ class ImageTool:
             }
 
         view_id = canonical
-        view_entry_expected_sha = _view_hash(manifest, view_id)
+        view_entry_expected_sha = view_hash(manifest, view_id)
         if view_entry_expected_sha is None:
             # Manifest does not know about this view id (older review
             # or partial render). Skip rather than fail the whole call.
             return None
         expected_sha = view_entry_expected_sha
         view_path = review_root / _VIEWS_DIRNAME / f"{view_id}.png"
-        if not _is_png(view_path, expected_sha):
+        if not is_png(view_path, expected_sha):
             return None
 
         if crop:

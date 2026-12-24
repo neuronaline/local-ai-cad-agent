@@ -7,13 +7,12 @@ in JSONL serialisation rules.
 """
 from __future__ import annotations
 
-import json
 import threading
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, ClassVar
 
-from agent.io import atomic_write_text
+from agent.io import append_jsonl, jsonl_line, parse_jsonl_line, read_jsonl, write_jsonl
 from agent.locks import project_history_lock
 
 
@@ -90,11 +89,8 @@ class ConversationStore:
             history: list[dict[str, Any]] = []
             log_path = project_dir / "conversation.jsonl"
             if log_path.exists():
-                for line in log_path.read_text(encoding="utf-8").splitlines():
-                    try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
+                for line in read_jsonl(log_path):
+                    item = parse_jsonl_line(line)
                     if (
                         isinstance(item, dict)
                         and item.get("role") in cls._KEPT_ROLES
@@ -112,15 +108,10 @@ class ConversationStore:
         with project_history_lock(project_dir):
             if not log_path.exists():
                 return []
-            for line in log_path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict) and not item.get("synthetic"):
-                        events.append(item)
-                except json.JSONDecodeError:
-                    continue
+            for line in read_jsonl(log_path):
+                item = parse_jsonl_line(line)
+                if isinstance(item, dict) and not item.get("synthetic"):
+                    events.append(item)
         return events
 
     @classmethod
@@ -133,12 +124,7 @@ class ConversationStore:
         log on every turn.
         """
         with project_history_lock(project_dir):
-            log_path = project_dir / "conversation.jsonl"
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as log:
-                log.write(
-                    json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n"
-                )
+            append_jsonl(project_dir / "conversation.jsonl", message)
             if isinstance(message, dict) and message.get("role") in cls._KEPT_ROLES:
                 with cls._cache_guard:
                     for cached in cls._cached_histories(project_dir):
@@ -180,15 +166,11 @@ class ConversationStore:
             log_path = project_dir / "conversation.jsonl"
             if not log_path.exists():
                 return False
-            lines = log_path.read_text(encoding="utf-8").splitlines()
+            lines = read_jsonl(log_path)
             for idx in range(len(lines) - 1, -1, -1):
-                try:
-                    item = json.loads(lines[idx])
-                except json.JSONDecodeError:
-                    continue
-                if matches(item):
-                    lines[idx] = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
-                    atomic_write_text(log_path, "\n".join(lines) + "\n")
+                if matches(parse_jsonl_line(lines[idx])):
+                    lines[idx] = jsonl_line(message)
+                    write_jsonl(log_path, lines)
                     return True
             return False
 
@@ -205,9 +187,9 @@ class ConversationStore:
 
         Centralises the ``conversation.jsonl`` writer so the SSE history
         filters (``_load_history`` / ``_KEPT_ROLES``) and the EventBus
-        status persistence share one per-project lock and one plain
-        ``open("a")`` handle. Non-role event envelopes do not alter active
-        LLM history (``_KEPT_ROLES``), so the message cache remains warm.
+        status persistence share one per-project lock. Non-role event
+        envelopes do not alter active LLM history (``_KEPT_ROLES``), so the
+        message cache remains warm.
         """
         record = {
             "timestamp": timestamp or cls._now_iso(),
@@ -215,12 +197,7 @@ class ConversationStore:
             "data": data,
         }
         with project_history_lock(project_dir):
-            log_path = project_dir / "conversation.jsonl"
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            with log_path.open("a", encoding="utf-8") as log:
-                log.write(
-                    json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-                )
+            append_jsonl(project_dir / "conversation.jsonl", record)
 
     @staticmethod
     def _now_iso() -> str:
@@ -229,51 +206,63 @@ class ConversationStore:
         return datetime.now(timezone.utc).isoformat()
 
     @classmethod
-    def rewind_to_user_message(
-        cls, project_dir: Path, user_index: int = -1
-    ) -> dict[str, Any] | None:
-        """Prune conversation.jsonl back to the user turn at ``user_index``
-        (0-based index among non-synthetic user messages; -1 denotes the latest).
+    def has_user_message(cls, project_dir: Path, message_id: str) -> bool:
+        """Return whether a user turn with ``message_id`` is already stored."""
+        return any(
+            item.get("role") == "user" and item.get("id") == message_id
+            for item in cls.load(project_dir)
+        )
 
-        Discards any trailing assistant/tool/continuation messages after that
-        user turn. Returns the targeted user message dict, or None if no matching
-        user turn is found.
+    @staticmethod
+    def message_text(message: dict[str, Any]) -> str:
+        """Return the text of a stored message, without its images."""
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n".join(
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        return ""
+
+    @classmethod
+    def rewind_to_user_message(
+        cls, project_dir: Path, *, message_id: str = "", user_index: int | None = None
+    ) -> dict[str, Any] | None:
+        """Prune conversation.jsonl back to one user turn and return it.
+
+        The turn is found by ``message_id``. ``user_index`` (0-based among the
+        non-synthetic user messages) only addresses old records without an ID.
+        With neither, the last user turn is used. Everything after the turn is
+        discarded. Returns ``None`` and leaves the file untouched when nothing
+        matches.
         """
         with project_history_lock(project_dir):
             cls.invalidate(project_dir)
             log_path = project_dir / "conversation.jsonl"
             if not log_path.exists():
                 return None
-            lines = log_path.read_text(encoding="utf-8").splitlines()
+            lines = read_jsonl(log_path)
             user_turns: list[tuple[int, dict[str, Any]]] = []
             for idx, line in enumerate(lines):
-                if not line.strip():
-                    continue
-                try:
-                    item = json.loads(line)
-                    if isinstance(item, dict) and item.get("role") == "user" and not item.get("synthetic"):
-                        user_turns.append((idx, item))
-                except json.JSONDecodeError:
-                    continue
-            if not user_turns:
+                item = parse_jsonl_line(line)
+                if isinstance(item, dict) and item.get("role") == "user" and not item.get("synthetic"):
+                    user_turns.append((idx, item))
+            target = None
+            if message_id:
+                target = next((turn for turn in user_turns if turn[1].get("id") == message_id), None)
+            elif user_index is None:
+                target = user_turns[-1] if user_turns else None
+            elif 0 <= user_index < len(user_turns) and not user_turns[user_index][1].get("id"):
+                target = user_turns[user_index]
+            if target is None:
                 return None
-            if -len(user_turns) <= user_index < len(user_turns):
-                target_idx, target_item = user_turns[user_index]
-            else:
-                target_idx, target_item = user_turns[-1]
-            kept_lines = lines[: target_idx + 1]
-            atomic_write_text(log_path, "\n".join(kept_lines) + "\n")
+            target_idx, target_item = target
+            write_jsonl(log_path, lines[: target_idx + 1])
             cls.invalidate(project_dir)
             return deepcopy(target_item)
-
-    @classmethod
-    def rewind_to_last_user_message(cls, project_dir: Path) -> dict[str, Any] | None:
-        """Prune conversation.jsonl back to the last user turn, discarding any
-        uncompleted trailing assistant/tool/continuation messages.
-
-        Returns the last user message dict, or None if no user turn is found.
-        """
-        return cls.rewind_to_user_message(project_dir, user_index=-1)
 
     @classmethod
     def clear(cls, project_dir: Path) -> bool:

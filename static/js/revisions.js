@@ -5,6 +5,7 @@ import {
   formatShortDate,
   registerOpenScadHighlight,
 } from './utils.js';
+import { isCodeDirty, setRestoreInFlight } from './editor.js';
 
 const historyDrawer = document.querySelector('#history-drawer');
 const historyBackdrop = document.querySelector('#history-backdrop');
@@ -311,7 +312,11 @@ export async function loadRevisions() {
       restore.textContent = rev.is_active ? 'Active' : 'Restore';
       restore.disabled = Boolean(rev.is_active);
       restore.addEventListener('click', async () => {
+        if (isCodeDirty() && !window.confirm(
+          'The editor has unsaved changes. Restoring this revision replaces them. Continue?'
+        )) return;
         restore.disabled = true;
+        setRestoreInFlight(true);
         try {
           const res = await api(`/api/projects/${encodeURIComponent(project)}/revisions/${encodeURIComponent(rev.id)}/restore`, {method: 'POST'});
           if (res && res.ok === false) {
@@ -322,6 +327,7 @@ export async function loadRevisions() {
         } catch (error) {
           currentAddMessage(error.message, 'error');
         } finally {
+          setRestoreInFlight(false);
           restore.disabled = Boolean(rev.is_active);
         }
       });

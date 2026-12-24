@@ -11,7 +11,6 @@ record ``cost: null`` alongside their exact token counts.
 """
 from __future__ import annotations
 
-import json
 import logging
 import math
 import re
@@ -20,7 +19,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from agent.io import atomic_write_text, utc_now_iso
+from agent.io import (
+    append_jsonl,
+    atomic_write_text,
+    jsonl_line,
+    parse_jsonl_line,
+    read_jsonl,
+    utc_now_iso,
+    write_jsonl,
+)
 from agent.locks import KeyedRLockRegistry
 from agent.settings import canonical_provider
 
@@ -30,6 +37,9 @@ SPENDING_DIRNAME = ".cad-agent"
 SPENDING_FILENAME = "spending.jsonl"
 BACKFILL_MARKER_FILENAME = ".spending_backfilled"
 VALID_PERIODS: frozenset[str] = frozenset({"all", "today", "week", "month"})
+
+# Ledger "project" of lesson compaction calls. Project names cannot contain "#".
+LESSONS_PROJECT = "#lessons"
 
 # Matches valid top-level project directory names (mirrors routes.PROJECT_NAME_RE).
 _PROJECT_DIR_RE = re.compile(
@@ -124,17 +134,15 @@ def _period_start_utc(period: str, *, now: datetime | None = None) -> datetime |
         raise ValueError(
             f"Invalid period {period!r}. Must be one of: {', '.join(sorted(VALID_PERIODS))}."
         )
-    current = now or datetime.now(timezone.utc)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    else:
-        current = current.astimezone(timezone.utc)
-    today_start = datetime(current.year, current.month, current.day, tzinfo=timezone.utc)
-    if period == "today":
-        return today_start
+    # Calendar days of the server's time zone, not of UTC.
+    local = (now or datetime.now(timezone.utc)).astimezone()
+    # Without tzinfo, for plain calendar arithmetic.
+    day = local.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
     if period == "week":
-        return today_start - timedelta(days=today_start.weekday())
-    return today_start.replace(day=1)
+        day -= timedelta(days=day.weekday())
+    elif period == "month":
+        day = day.replace(day=1)
+    return day.astimezone(timezone.utc)  # applies the offset valid on that day
 
 
 def _is_empty_usage(rec: dict[str, Any]) -> bool:
@@ -288,16 +296,11 @@ class SpendingStore:
                         fallback_ts = datetime.fromtimestamp(
                             conv_path.stat().st_mtime, tz=timezone.utc
                         ).isoformat()
-                        raw_lines = conv_path.read_text(encoding="utf-8").splitlines()
+                        raw_lines = read_jsonl(conv_path)
                     except OSError:
                         continue
                     for line in raw_lines:
-                        if not line.strip():
-                            continue
-                        try:
-                            item = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
+                        item = parse_jsonl_line(line)
                         if not isinstance(item, dict) or item.get("type") != "agent_usage":
                             continue
                         data = item.get("data")
@@ -323,11 +326,7 @@ class SpendingStore:
                 key=lambda pair: (_parse_iso_utc(pair[0]) or _MIN_UTC, pair[0])
             )
             if backfilled:
-                serialized = "\n".join(
-                    json.dumps(rec, ensure_ascii=False, separators=(",", ":"))
-                    for _, rec in backfilled
-                ) + "\n"
-                atomic_write_text(ledger, serialized)
+                write_jsonl(ledger, (jsonl_line(rec) for _, rec in backfilled))
             atomic_write_text(marker, utc_now_iso() + "\n")
             _RECORDS_CACHE.pop(key, None)
             if backfilled:
@@ -350,24 +349,17 @@ class SpendingStore:
             _RECORDS_CACHE[key] = (None, [])
             return []
 
-        records: list[dict[str, Any]] = []
         try:
-            text = ledger.read_text(encoding="utf-8")
+            lines = read_jsonl(ledger)
         except OSError:
             return []
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if (
-                isinstance(item, dict)
-                and isinstance(item.get("project"), str)
-                and item["project"].strip()
-            ):
-                records.append(item)
+        records = [
+            item
+            for item in map(parse_jsonl_line, lines)
+            if isinstance(item, dict)
+            and isinstance(item.get("project"), str)
+            and item["project"].strip()
+        ]
         _RECORDS_CACHE[key] = (sig, records)
         return records
 
@@ -412,11 +404,7 @@ class SpendingStore:
             records = cls._load_records_locked(root, key)
             if not _is_empty_usage(record):
                 ledger = _ledger_path(root)
-                ledger.parent.mkdir(parents=True, exist_ok=True)
-                with ledger.open("a", encoding="utf-8") as handle:
-                    handle.write(
-                        json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
-                    )
+                append_jsonl(ledger, record)
                 records.append(record)
                 _RECORDS_CACHE[key] = (_file_sig(ledger), records)
             summary = _aggregate_records(
@@ -482,6 +470,7 @@ class SpendingStore:
         grouped_active: dict[str, list[dict[str, Any]]] = {}
         deleted_records: list[dict[str, Any]] = []
         deleted_keys: set[tuple[str, str]] = set()
+        lessons_records: list[dict[str, Any]] = []
         valid_records: list[dict[str, Any]] = []
 
         for rec in filtered:
@@ -489,7 +478,9 @@ class SpendingStore:
             if not proj:
                 continue
             valid_records.append(rec)
-            if not rec.get("archived") and proj in existing_projects:
+            if proj == LESSONS_PROJECT:
+                lessons_records.append(rec)
+            elif not rec.get("archived") and proj in existing_projects:
                 grouped_active.setdefault(proj, []).append(rec)
             else:
                 archived_at = str(rec.get("archived_at") or "").strip()
@@ -530,6 +521,7 @@ class SpendingStore:
             "summary": overall,
             "projects": projects,
             "deleted_projects": deleted_summary,
+            "lessons": _aggregate_records(lessons_records) if lessons_records else None,
         }
 
     @classmethod
@@ -544,28 +536,17 @@ class SpendingStore:
         if not ledger.is_file():
             return 0
         try:
-            lines = ledger.read_text(encoding="utf-8").splitlines()
+            lines = read_jsonl(ledger)
         except OSError:
             return 0
         updated = 0
-        rewritten: list[str] = []
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                rewritten.append(line)
-                continue
+        for index, line in enumerate(lines):
+            item = parse_jsonl_line(line)
             if isinstance(item, dict) and mutator(item):
                 updated += 1
-                rewritten.append(
-                    json.dumps(item, ensure_ascii=False, separators=(",", ":"))
-                )
-            else:
-                rewritten.append(line)
+                lines[index] = jsonl_line(item)
         if updated > 0:
-            atomic_write_text(ledger, "\n".join(rewritten) + "\n")
+            write_jsonl(ledger, lines)
             _RECORDS_CACHE.pop(key, None)
         return updated
 

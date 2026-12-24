@@ -1,32 +1,6 @@
 // Client wrapper for SharedWorker SSE multiplexing with automatic EventSource fallback.
 (function (global) {
-  const KNOWN_EVENTS = [
-    'agent_status',
-    'question',
-    'agent_stream_reset',
-    'agent_reasoning_delta',
-    'agent_content_delta',
-    'agent_tool_delta',
-    'agent_stream_end',
-    'agent_message',
-    'agent_usage',
-    'tool_status',
-    'preview_updated',
-    'revision_updated',
-    'screenshot_updated',
-    'review_updated',
-    'agent_error',
-    'agent_stopped',
-    'export_ready',
-    'conversation_reset',
-    'user_message',
-    'project_created',
-    'project_deleted',
-    'project_renamed',
-    'settings_updated',
-    'reflection_notice',
-    'stream_reset',
-  ];
+  const KNOWN_EVENTS = global.CAD_STREAM_EVENTS; // stream-events.js
 
   /**
    * Subscribe to server events. ``project`` scopes delivery to one project
@@ -39,7 +13,7 @@
 
     if (typeof SharedWorker !== 'undefined') {
       try {
-        const worker = new SharedWorker('/static/js/stream-worker.js', 'cad-agent-stream');
+        const worker = new SharedWorker('/static/js/stream-worker.js', 'cad-agent-stream-2');
         const port = worker.port;
 
         port.onmessage = function (e) {
@@ -54,21 +28,26 @@
           }
         };
 
-        port.start();
-        port.postMessage({ action: 'subscribe', project: scope });
-
-        const unsubscribe = function () {
-          try {
-            port.postMessage({ action: 'unsubscribe' });
-            port.close();
-          } catch (_) {}
+        const subscribe = () => port.postMessage({ action: 'subscribe', project: scope });
+        const unsubscribe = () => port.postMessage({ action: 'unsubscribe' });
+        const resubscribe = (event) => {
+          if (!event.persisted) return;
+          if (onError) onError(); // the events since ``pagehide`` are lost
+          subscribe();
         };
-        window.addEventListener('beforeunload', unsubscribe);
+
+        port.start();
+        subscribe();
+        // Not ``beforeunload``: after it the user can still choose to stay on the page.
+        window.addEventListener('pagehide', unsubscribe);
+        window.addEventListener('pageshow', resubscribe);
 
         return {
           close() {
-            window.removeEventListener('beforeunload', unsubscribe);
+            window.removeEventListener('pagehide', unsubscribe);
+            window.removeEventListener('pageshow', resubscribe);
             unsubscribe();
+            port.close();
           },
         };
       } catch (err) {

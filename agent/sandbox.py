@@ -5,11 +5,18 @@ import ctypes
 import errno
 import os
 import shutil
+import site
 import sys
 from pathlib import Path
 
 _BWRAP = shutil.which("bwrap")
 OPENSCAD_LIBRARY_DIR = Path(__file__).resolve().parent.parent / "vendor" / "openscad"
+
+
+class SandboxUnavailableError(RuntimeError):
+    """The host cannot set up the CAD sandbox."""
+
+
 _DENIED_SYSCALLS = (
     "ptrace",
     "process_vm_readv",
@@ -29,7 +36,7 @@ def seccomp_filter_fd() -> int:
     try:
         lib = ctypes.CDLL("libseccomp.so.2")
     except OSError as error:
-        raise RuntimeError("libseccomp is required for CAD sandboxing.") from error
+        raise SandboxUnavailableError("libseccomp is required for CAD sandboxing.") from error
 
     lib.seccomp_init.argtypes = [ctypes.c_uint32]
     lib.seccomp_init.restype = ctypes.c_void_p
@@ -45,15 +52,15 @@ def seccomp_filter_fd() -> int:
     deny = 0x00050000 | errno.EPERM
     context = lib.seccomp_init(allow)
     if not context:
-        raise RuntimeError("Unable to initialize the CAD seccomp filter.")
+        raise SandboxUnavailableError("Unable to initialize the CAD seccomp filter.")
     fd = os.memfd_create("cad-agent-seccomp", os.MFD_CLOEXEC)
     try:
         for name in _DENIED_SYSCALLS:
             syscall = lib.seccomp_syscall_resolve_name(name.encode())
             if syscall >= 0 and lib.seccomp_rule_add(context, deny, syscall, 0) != 0:
-                raise RuntimeError(f"Unable to block sandbox syscall: {name}")
+                raise SandboxUnavailableError(f"Unable to block sandbox syscall: {name}")
         if lib.seccomp_export_bpf(context, fd) != 0:
-            raise RuntimeError("Unable to export the CAD seccomp filter.")
+            raise SandboxUnavailableError("Unable to export the CAD seccomp filter.")
         os.lseek(fd, 0, os.SEEK_SET)
         return fd
     except Exception:
@@ -74,7 +81,7 @@ def command(
 ) -> tuple[list[str], int]:
     """Build a fail-closed Bubblewrap command and its inherited seccomp fd."""
     if not _BWRAP:
-        raise RuntimeError("bubblewrap (bwrap) is required for CAD sandboxing.")
+        raise SandboxUnavailableError("bubblewrap (bwrap) is required for CAD sandboxing.")
     workspace = workspace.resolve()
     python_root = Path(sys.prefix).resolve()
     if executable == "/venv/bin/python" and not (python_root / "bin" / "python").is_file():
@@ -126,15 +133,14 @@ def command(
             extra_binds.extend(["--ro-bind-try", str(repo_scad_bin), str(repo_scad_bin)])
             path_dirs.append(str(repo_scad_bin))
 
+    # The user's packages only when Python itself uses them, and never ahead of
+    # the environment's own: another numpy there would replace the tested one.
     python_env_vars: list[str] = []
-    try:
-        import site
-        user_site = Path(site.getusersitepackages()).resolve()
-        if user_site.is_dir():
-            extra_binds.extend(["--ro-bind-try", str(user_site), str(user_site)])
-            python_env_vars.extend(["--setenv", "PYTHONPATH", str(user_site)])
-    except Exception:
-        pass
+    user_site = Path(site.getusersitepackages()).resolve()
+    if site.ENABLE_USER_SITE and user_site.is_dir():
+        own_packages = f"/venv/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
+        extra_binds.extend(["--ro-bind-try", str(user_site), str(user_site)])
+        python_env_vars.extend(["--setenv", "PYTHONPATH", f"{own_packages}:{user_site}"])
 
     openscad_env_vars: list[str] = []
     if OPENSCAD_LIBRARY_DIR.is_dir():

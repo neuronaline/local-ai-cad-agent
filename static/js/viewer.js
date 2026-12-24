@@ -283,7 +283,6 @@ export class CadViewer {
             }
             this.clear();
             this.cadDimensions = size;
-            this._refreshGridWarning();
             geometry.center();
             const material = new THREE.MeshStandardMaterial({
               color: '#8ea8ff', metalness: 0.12, roughness: 0.56, wireframe: this.wireframe,
@@ -304,6 +303,7 @@ export class CadViewer {
             };
             this.boxHelper = new THREE.BoxHelper(this.model, 0xb9c9ff);
             this.scene.add(this.model, this.boxHelper);
+            this._refreshGridWarning();
             this.emptyState.hidden = true;
             this._setHasModelState(true);
             const isVisible = this.container.clientWidth > 0 && this.container.clientHeight > 0;

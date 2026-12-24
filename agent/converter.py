@@ -2,23 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import tempfile
 from typing import Any
-from xml.sax.saxutils import escape as xml_escape, unescape as xml_unescape
+from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
+import numpy as np
+
 from agent.revisions import compute_model_sha256
-from agent.sandbox import OPENSCAD_LIBRARY_DIR, _BWRAP, command as sandbox_command
 from agent.tools.cad_scripts.renderer import load_stl, render_iso
-from agent.tools.cad_tool import _supports_manifold
-from agent.tools.process_runner import acquire_build_slot
 
 SUPPORTED_EXPORT_FORMATS = frozenset({"stl", "scad", "3mf"})
 
@@ -29,94 +26,61 @@ EXPORT_MIME_TYPES: dict[str, str] = {
 }
 
 
-def find_openscad() -> str | None:
-    """Locate the openscad executable on PATH or in local .venv."""
-    direct = shutil.which("openscad")
-    if direct:
-        return direct
-    repo_root = Path(__file__).resolve().parent.parent
-    for candidate in (
-        repo_root / ".venv" / "bin" / "openscad",
-        repo_root / ".venv" / "openscad",
-    ):
-        if candidate.is_file():
-            return str(candidate)
-    return None
-
-
-# Archive entries written by :func:`enrich_3mf_archive`.
+# Archive entries written by :func:`write_3mf`.
 PRUSA_CONFIG_ENTRY = "Metadata/Slic3r_PE.config"
 BAMBU_CONFIG_ENTRY = "Metadata/project_settings.config"
 MODEL_SETTINGS_ENTRY = "Metadata/model_settings.config"
 SLICE_INFO_ENTRY = "Metadata/slice_info.config"
 PROFILE_ENTRY = "Metadata/cad_agent_print_profile.json"
 THUMBNAIL_ENTRY = "Metadata/thumbnail.png"
-_THUMBNAIL_REL_TYPE = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail"
 _BAMBU_STUDIO_VERSION = "02.08.02.61"
 
-_PRUSA_INFILL_MAP: dict[str, str] = {
-    "gyroid": "gyroid",
-    "grid": "grid",
-    "cubic": "cubic",
-    "adaptivecubic": "adaptivecubic",
-    "honeycomb": "honeycomb",
-    "3dhoneycomb": "3dhoneycomb",
-    "crosshatch": "gyroid",
-    "rectilinear": "rectilinear",
-    "zig-zag": "rectilinear",
-    "concentric": "concentric",
-    "lightning": "lightning",
+_CONTENT_TYPES = {
+    "rels": "application/vnd.openxmlformats-package.relationships+xml",
+    "model": "application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
+    "config": "text/plain",
+    "json": "application/json",
+    "png": "image/png",
 }
-_PRUSA_SURFACE_MAP: dict[str, str] = {
-    "monotonicline": "monotoniclines",
-    "monotonic": "monotonic",
-    "concentric": "concentric",
-    "rectilinear": "rectilinear",
-    "zig-zag": "rectilinear",
-}
-_PRUSA_SEAM_MAP: dict[str, str] = {
-    "aligned": "aligned",
-    "back": "rear",
-    "random": "random",
-    "nearest": "nearest",
-}
-
-_BAMBU_INFILL_MAP: dict[str, str] = {
-    "gyroid": "gyroid",
-    "grid": "grid",
-    "cubic": "cubic",
-    "adaptivecubic": "adaptivecubic",
-    "honeycomb": "honeycomb",
-    "3dhoneycomb": "3dhoneycomb",
-    "crosshatch": "crosshatch",
-    "rectilinear": "zig-zag",
-    "zig-zag": "zig-zag",
-    "concentric": "concentric",
-    "lightning": "lightning",
-}
-_BAMBU_SURFACE_MAP: dict[str, str] = {
-    "monotonicline": "monotonicline",
-    "monotonic": "monotonic",
-    "concentric": "concentric",
-    "rectilinear": "zig-zag",
-    "zig-zag": "zig-zag",
-}
-_BAMBU_SEAM_MAP: dict[str, str] = {
-    "aligned": "aligned",
-    "back": "back",
-    "random": "random",
-    "nearest": "nearest",
-}
-_BAMBU_IRONING_MAP: dict[str, str] = {
-    "no iron": "no ironing",
-    "top": "top",
-    "topmost": "topmost",
-}
-_BAMBU_WALL_SEQUENCE_MAP: dict[str, str] = {
-    "inner/outer": "inner wall/outer wall",
-    "outer/inner": "outer wall/inner wall",
-    "inner/outer/inner": "inner-outer-inner wall",
-}
+_CONTENT_TYPES_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+    + "".join(
+        f'\t<Default Extension="{extension}" ContentType="{content_type}" />\n'
+        for extension, content_type in _CONTENT_TYPES.items()
+    )
+    + "</Types>\n"
+)
+_RELS_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+    '\t<Relationship Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" '
+    'Target="/3D/3dmodel.model" Id="rel0" />\n'
+    "{thumbnail}"
+    "</Relationships>\n"
+)
+_THUMBNAIL_REL_XML = (
+    '\t<Relationship Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail" '
+    f'Target="/{THUMBNAIL_ENTRY}" Id="rel-cad-thumbnail" />\n'
+)
+# 3MF core spec: <metadata> elements precede <resources>.
+_MODEL_XML = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<model unit="millimeter" xml:lang="en-US" '
+    'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n'
+    "{metadata}"
+    "\t<resources>\n{objects}\n\t</resources>\n"
+    "\t<build>\n{items}\n\t</build>\n"
+    "</model>\n"
+)
+_OBJECT_XML = (
+    '\t\t<object id="{id}" name="{name}" type="model">\n'
+    "\t\t\t<mesh>\n"
+    "\t\t\t\t<vertices>\n{vertices}\n\t\t\t\t</vertices>\n"
+    "\t\t\t\t<triangles>\n{triangles}\n\t\t\t\t</triangles>\n"
+    "\t\t\t</mesh>\n"
+    "\t\t</object>"
+)
 
 
 def _num_str(val: Any) -> str:
@@ -147,21 +111,6 @@ def build_prusa_slicer_config(profile: dict[str, Any]) -> str:
     bz = int(round(float(profile.get("bed_z_mm", min(bx, by)))))
     def_lw = profile.get("line_width_mm", round(nozzle_dia * 1.05, 2))
 
-    infill_pat = _PRUSA_INFILL_MAP.get(
-        str(profile.get("infill_pattern", "gyroid")), "gyroid"
-    )
-    top_pat = _PRUSA_SURFACE_MAP.get(
-        str(profile.get("top_surface_pattern", "monotonicline")), "monotoniclines"
-    )
-    bot_pat = _PRUSA_SURFACE_MAP.get(
-        str(profile.get("bottom_surface_pattern", "monotonic")), "monotonic"
-    )
-    raw_ironing = str(profile.get("ironing_type", "no iron")).strip().lower()
-    ironing_on = 0 if raw_ironing in ("no iron", "no ironing", "none", "off", "0", "") else 1
-    prusa_ironing_type = "topmost" if raw_ironing == "topmost" else "top"
-    seam_pos = _PRUSA_SEAM_MAP.get(str(profile.get("seam_position", "aligned")), "aligned")
-    wall_seq = str(profile.get("wall_sequence", "inner/outer"))
-
     settings = {
         "nozzle_diameter": _num_str(nozzle_dia),
         "min_layer_height": _num_str(round(max(0.04, nozzle_dia * 0.20), 2)),
@@ -169,80 +118,78 @@ def build_prusa_slicer_config(profile: dict[str, Any]) -> str:
         "layer_height": _num_str(lh),
         "first_layer_height": _num_str(first_lh),
         "extrusion_width": _num_str(def_lw),
-        "first_layer_extrusion_width": _num_str(profile.get("initial_layer_line_width_mm", def_lw)),
-        "external_perimeter_extrusion_width": _num_str(profile.get("outer_wall_line_width_mm", def_lw)),
-        "perimeter_extrusion_width": _num_str(profile.get("inner_wall_line_width_mm", def_lw)),
-        "top_infill_extrusion_width": _num_str(profile.get("top_surface_line_width_mm", def_lw)),
-        "infill_extrusion_width": _num_str(profile.get("sparse_infill_line_width_mm", def_lw)),
-        "solid_infill_extrusion_width": _num_str(profile.get("internal_solid_infill_line_width_mm", def_lw)),
-        "support_material_extrusion_width": _num_str(profile.get("support_line_width_mm", def_lw)),
+        "first_layer_extrusion_width": _num_str(def_lw),
+        "external_perimeter_extrusion_width": _num_str(def_lw),
+        "perimeter_extrusion_width": _num_str(def_lw),
+        "top_infill_extrusion_width": _num_str(def_lw),
+        "infill_extrusion_width": _num_str(def_lw),
+        "solid_infill_extrusion_width": _num_str(def_lw),
+        "support_material_extrusion_width": _num_str(def_lw),
         "perimeters": profile.get("wall_loops", 3),
         "top_solid_layers": profile.get("top_shell_layers", 4),
         "bottom_solid_layers": profile.get("bottom_shell_layers", 4),
-        "perimeter_generator": profile.get("wall_generator", "arachne"),
-        "thin_walls": 1 if profile.get("detect_thin_wall", True) else 0,
-        "seam_position": seam_pos,
-        "external_perimeters_first": 1 if wall_seq == "outer/inner" else 0,
-        "elefant_foot_compensation": _num_str(profile.get("elefant_foot_compensation_mm", 0.10)),
-        "xy_size_compensation": _num_str(profile.get("xy_contour_compensation_mm", 0.0)),
-        "ironing": ironing_on,
-        "ironing_type": prusa_ironing_type,
-        "ironing_flowrate": f"{profile.get('ironing_flow_percent', 15)}%",
-        "ironing_speed": profile.get("ironing_speed_mms", 30),
+        "perimeter_generator": "arachne",
+        "thin_walls": 1,
+        "seam_position": "aligned",
+        "external_perimeters_first": 0,
+        "elefant_foot_compensation": "0.1",
+        "xy_size_compensation": "0",
+        "ironing": 0,
+        "ironing_type": "top",
+        "ironing_flowrate": "15%",
+        "ironing_speed": 30,
         "fill_density": f"{profile.get('infill_density_percent', 20)}%",
-        "fill_pattern": infill_pat,
-        "top_fill_pattern": top_pat,
-        "bottom_fill_pattern": bot_pat,
-        "infill_overlap": f"{profile.get('infill_wall_overlap_percent', 15)}%",
+        "fill_pattern": profile.get("infill_pattern", "gyroid"),
+        "top_fill_pattern": "monotoniclines",
+        "bottom_fill_pattern": "monotonic",
+        "infill_overlap": "15%",
         "support_material": support,
         "support_material_auto": support,
         "support_material_style": "organic" if profile.get("support_type", "normal") == "tree" else "grid",
-        "support_material_threshold": profile.get("support_threshold_angle", 45),
-        "support_material_buildplate_only": (
-            1 if profile.get("support_on_build_plate_only", False) else 0
-        ),
+        "support_material_threshold": 45,
+        "support_material_buildplate_only": 0,
         "support_material_contact_distance": _num_str(profile.get("support_top_z_distance_mm", 0.20)),
         "support_material_bottom_contact_distance": _num_str(
             profile.get("support_bottom_z_distance_mm", 0.20)
         ),
-        "support_material_interface_layers": profile.get("support_interface_top_layers", 2),
-        "bridge_flow_ratio": _num_str(profile.get("bridge_flow", 0.95)),
-        "thick_bridges": 1 if profile.get("thick_bridges", False) else 0,
+        "support_material_interface_layers": 2,
+        "bridge_flow_ratio": "0.95",
+        "thick_bridges": 0,
         "brim_width": _num_str(brim_width),
         "skirts": 0 if brim_enabled else 1,
         "filament_type": material,
-        "first_layer_temperature": profile.get("nozzle_temp_initial_c", 220),
+        "first_layer_temperature": profile.get("nozzle_temp_initial_c", 215),
         "temperature": profile.get("nozzle_temp_c", 215),
         "first_layer_bed_temperature": profile.get("bed_temp_initial_c", 60),
         "bed_temperature": profile.get("bed_temp_c", 60),
         "min_fan_speed": profile.get("fan_min_percent", 100),
         "max_fan_speed": profile.get("fan_max_percent", 100),
         "bridge_fan_speed": profile.get("overhang_fan_percent", 100),
-        "cooling": 1 if profile.get("slow_down_for_layer_cooling", True) else 0,
+        "cooling": 1,
         "max_volumetric_speed": _num_str(profile.get("max_volumetric_speed_mm3s", 16.0)),
-        "first_layer_speed": profile.get("initial_layer_speed_mms", 50),
-        "first_layer_infill_speed": profile.get("initial_layer_infill_speed_mms", 80),
-        "external_perimeter_speed": profile.get("outer_wall_speed_mms", 120),
-        "perimeter_speed": profile.get("inner_wall_speed_mms", 180),
-        "infill_speed": profile.get("sparse_infill_speed_mms", 200),
-        "solid_infill_speed": profile.get("internal_solid_infill_speed_mms", 180),
-        "top_solid_infill_speed": profile.get("top_surface_speed_mms", 100),
-        "bridge_speed": profile.get("bridge_speed_mms", 40),
-        "support_material_speed": profile.get("support_speed_mms", 120),
-        "travel_speed": profile.get("travel_speed_mms", 350),
-        "enable_dynamic_overhang_speeds": 1 if profile.get("slow_down_overhangs", True) else 0,
-        "default_acceleration": profile.get("default_acceleration_mms2", 6000),
-        "external_perimeter_acceleration": profile.get("outer_wall_acceleration_mms2", 3000),
-        "perimeter_acceleration": profile.get("inner_wall_acceleration_mms2", 6000),
-        "top_solid_infill_acceleration": profile.get("top_surface_acceleration_mms2", 2000),
-        "first_layer_acceleration": profile.get("initial_layer_acceleration_mms2", 500),
-        "travel_acceleration": profile.get("travel_acceleration_mms2", 10000),
+        "first_layer_speed": 50,
+        "first_layer_infill_speed": 80,
+        "external_perimeter_speed": 120,
+        "perimeter_speed": 180,
+        "infill_speed": 200,
+        "solid_infill_speed": 180,
+        "top_solid_infill_speed": 100,
+        "bridge_speed": 40,
+        "support_material_speed": 120,
+        "travel_speed": 350,
+        "enable_dynamic_overhang_speeds": 1,
+        "default_acceleration": 6000,
+        "external_perimeter_acceleration": 3000,
+        "perimeter_acceleration": 6000,
+        "top_solid_infill_acceleration": 2000,
+        "first_layer_acceleration": 500,
+        "travel_acceleration": 10000,
         "retract_length": _num_str(profile.get("retraction_length_mm", 0.8)),
-        "retract_speed": profile.get("retraction_speed_mms", 30),
-        "retract_lift": _num_str(profile.get("z_hop_mm", 0.4)),
+        "retract_speed": 30,
+        "retract_lift": "0.4",
         "filament_density": _num_str(profile.get("filament_density_g_cm3", 1.24)),
         "filament_diameter": "1.75",
-        "filament_cost": _num_str(profile.get("filament_cost_per_kg", 20.0)),
+        "filament_cost": "20",
         "extrusion_multiplier": _num_str(profile.get("filament_flow_ratio", 0.98)),
         "printer_model": str(profile.get("printer_model") or ""),
         "bed_shape": f"0x0,{bx}x0,{bx}x{by},0x{by}",
@@ -267,7 +214,7 @@ def build_bambu_slice_info_config() -> str:
 
 
 def build_bambu_orca_config(profile: dict[str, Any]) -> str:
-    """Translate an LLM-generated print profile 1:1 into Bambu Studio / OrcaSlicer ``project_settings.config``."""
+    """Translate a print profile into Bambu Studio / OrcaSlicer ``project_settings.config``."""
     nozzle_dia = float(profile.get("nozzle_diameter_mm", 0.4))
     nozzle_str = _num_str(nozzle_dia)
     lh = float(profile.get("layer_height_mm", 0.20))
@@ -275,12 +222,9 @@ def build_bambu_orca_config(profile: dict[str, Any]) -> str:
     top_layers = int(profile.get("top_shell_layers", 4))
     bot_layers = int(profile.get("bottom_shell_layers", 4))
     brim_enabled = bool(profile.get("brim_enabled"))
-    brim_type = str(profile.get("brim_type", "outer_only" if brim_enabled else "no_brim"))
-    if not brim_enabled:
-        brim_type = "no_brim"
     brim_width = profile.get("brim_width_mm", 6) if brim_enabled else 0
     material = str(profile.get("material", "PLA")).upper()
-    nozzle_temp_init = int(round(float(profile.get("nozzle_temp_initial_c", 220))))
+    nozzle_temp_init = int(round(float(profile.get("nozzle_temp_initial_c", 215))))
     nozzle_temp = int(round(float(profile.get("nozzle_temp_c", 215))))
     bed_temp_init = str(int(round(float(profile.get("bed_temp_initial_c", 60)))))
     bed_temp = str(int(round(float(profile.get("bed_temp_c", 60)))))
@@ -292,23 +236,11 @@ def build_bambu_orca_config(profile: dict[str, Any]) -> str:
     printer_tag = re.sub(r"^Bambu Lab\s+", "BBL ", printer_model, flags=re.IGNORECASE)
     nozzle_suffix = "" if abs(nozzle_dia - 0.4) < 1e-3 else f" {nozzle_str} nozzle"
     printer_structure = str(profile.get("printer_structure") or "i3")
-    printer_settings_id = str(profile.get("bambu_printer_settings_id") or f"{printer_model} {nozzle_str} nozzle")
-    print_settings_id = str(profile.get("bambu_print_settings_id") or f"{lh:.2f}mm Standard @{printer_tag}{nozzle_suffix}")
-    filament_settings_id = str(profile.get("bambu_filament_settings_id") or f"Generic {material} @{printer_tag}")
+    infill_pattern = profile.get("infill_pattern", "gyroid")
     filament_id = str(profile.get("filament_id") or "GFL99")
     filament_density = _num_str(profile.get("filament_density_g_cm3", 1.24))
-    filament_cost = _num_str(profile.get("filament_cost_per_kg", 20.0))
     filament_flow = _num_str(profile.get("filament_flow_ratio", 0.98))
-
-    def_lw = _num_str(profile.get("line_width_mm", round(nozzle_dia * 1.05, 2)))
-    init_lw = _num_str(profile.get("initial_layer_line_width_mm", def_lw))
-    outer_lw = _num_str(profile.get("outer_wall_line_width_mm", def_lw))
-    inner_lw = _num_str(profile.get("inner_wall_line_width_mm", def_lw))
-    top_lw = _num_str(profile.get("top_surface_line_width_mm", def_lw))
-    sparse_lw = _num_str(profile.get("sparse_infill_line_width_mm", def_lw))
-    solid_lw = _num_str(profile.get("internal_solid_infill_line_width_mm", def_lw))
-    sup_lw = _num_str(profile.get("support_line_width_mm", def_lw))
-    one_wall_top = bool(profile.get("only_one_wall_top", False))
+    line_width = _num_str(profile.get("line_width_mm", round(nozzle_dia * 1.05, 2)))
 
     config: dict[str, Any] = {
         "from": "project",
@@ -317,14 +249,14 @@ def build_bambu_orca_config(profile: dict[str, Any]) -> str:
         "printer_variant": nozzle_str,
         "printer_structure": printer_structure,
         "printer_technology": "FFF",
-        "printer_settings_id": printer_settings_id,
-        "print_settings_id": print_settings_id,
-        "filament_settings_id": [filament_settings_id],
+        "printer_settings_id": f"{printer_model} {nozzle_str} nozzle",
+        "print_settings_id": f"{lh:.2f}mm Standard @{printer_tag}{nozzle_suffix}",
+        "filament_settings_id": [f"Generic {material} @{printer_tag}"],
         "filament_ids": [filament_id],
         "filament_vendor": ["Generic"],
         "filament_type": [material],
         "filament_density": [filament_density],
-        "filament_cost": [filament_cost],
+        "filament_cost": ["20"],
         "filament_diameter": ["1.75"],
         "filament_flow_ratio": [filament_flow],
         "filament_colour": ["#00AE42"],
@@ -336,62 +268,48 @@ def build_bambu_orca_config(profile: dict[str, Any]) -> str:
         "max_layer_height": [_num_str(round(min(0.80, nozzle_dia * 0.70), 2))],
         "layer_height": _num_str(lh),
         "initial_layer_print_height": _num_str(first_lh),
-        "line_width": def_lw,
-        "initial_layer_line_width": init_lw,
-        "outer_wall_line_width": outer_lw,
-        "inner_wall_line_width": inner_lw,
-        "top_surface_line_width": top_lw,
-        "sparse_infill_line_width": sparse_lw,
-        "internal_solid_infill_line_width": solid_lw,
-        "support_line_width": sup_lw,
-        "skin_infill_line_width": sparse_lw,
-        "skeleton_infill_line_width": sparse_lw,
+        "line_width": line_width,
+        "initial_layer_line_width": line_width,
+        "outer_wall_line_width": line_width,
+        "inner_wall_line_width": line_width,
+        "top_surface_line_width": line_width,
+        "sparse_infill_line_width": line_width,
+        "internal_solid_infill_line_width": line_width,
+        "support_line_width": line_width,
+        "skin_infill_line_width": line_width,
+        "skeleton_infill_line_width": line_width,
         "wall_loops": str(profile.get("wall_loops", 3)),
         "top_shell_layers": str(top_layers),
         "bottom_shell_layers": str(bot_layers),
         "top_shell_thickness": _num_str(round(top_layers * lh, 2)),
         "bottom_shell_thickness": _num_str(round(bot_layers * lh, 2)),
-        "wall_generator": str(profile.get("wall_generator", "arachne")),
-        "detect_thin_wall": "1" if profile.get("detect_thin_wall", True) else "0",
-        "seam_position": _BAMBU_SEAM_MAP.get(str(profile.get("seam_position", "aligned")), "aligned"),
-        "wall_sequence": _BAMBU_WALL_SEQUENCE_MAP.get(
-            str(profile.get("wall_sequence", "inner/outer")),
-            "inner wall/outer wall",
-        ),
-        "top_one_wall_type": "all top" if one_wall_top else "not apply",
-        "elefant_foot_compensation": _num_str(profile.get("elefant_foot_compensation_mm", 0.10)),
-        "xy_hole_compensation": _num_str(profile.get("xy_hole_compensation_mm", 0.0)),
-        "xy_contour_compensation": _num_str(profile.get("xy_contour_compensation_mm", 0.0)),
-        "precise_z_height": "1" if profile.get("precise_z_height", True) else "0",
-        "ironing_type": _BAMBU_IRONING_MAP.get(
-            str(profile.get("ironing_type", "no iron")).strip().lower(), "no ironing"
-        ),
-        "ironing_flow": f"{profile.get('ironing_flow_percent', 15)}%",
-        "ironing_speed": str(profile.get("ironing_speed_mms", 30)),
+        "wall_generator": "arachne",
+        "detect_thin_wall": "1",
+        "seam_position": "aligned",
+        "wall_sequence": "inner wall/outer wall",
+        "top_one_wall_type": "not apply",
+        "elefant_foot_compensation": "0.1",
+        "xy_hole_compensation": "0",
+        "xy_contour_compensation": "0",
+        "precise_z_height": "1",
+        "ironing_type": "no ironing",
+        "ironing_flow": "15%",
+        "ironing_speed": "30",
         "sparse_infill_density": f"{profile.get('infill_density_percent', 20)}%",
-        "sparse_infill_pattern": _BAMBU_INFILL_MAP.get(
-            str(profile.get("infill_pattern", "gyroid")),
-            "gyroid",
-        ),
-        "top_surface_pattern": _BAMBU_SURFACE_MAP.get(
-            str(profile.get("top_surface_pattern", "monotonicline")), "monotonicline"
-        ),
-        "bottom_surface_pattern": _BAMBU_SURFACE_MAP.get(
-            str(profile.get("bottom_surface_pattern", "monotonic")), "monotonic"
-        ),
-        "infill_wall_overlap": f"{profile.get('infill_wall_overlap_percent', 15)}%",
+        "sparse_infill_pattern": "zig-zag" if infill_pattern == "rectilinear" else infill_pattern,
+        "top_surface_pattern": "monotonicline",
+        "bottom_surface_pattern": "monotonic",
+        "infill_wall_overlap": "15%",
         "enable_support": "1" if profile.get("support_enabled", False) else "0",
         "support_type": "tree(auto)" if profile.get("support_type", "normal") == "tree" else "normal(auto)",
-        "support_threshold_angle": str(profile.get("support_threshold_angle", 45)),
-        "support_on_build_plate_only": (
-            "1" if profile.get("support_on_build_plate_only", False) else "0"
-        ),
+        "support_threshold_angle": "45",
+        "support_on_build_plate_only": "0",
         "support_top_z_distance": _num_str(profile.get("support_top_z_distance_mm", 0.20)),
         "support_bottom_z_distance": _num_str(profile.get("support_bottom_z_distance_mm", 0.20)),
-        "support_interface_top_layers": str(profile.get("support_interface_top_layers", 2)),
-        "bridge_flow": _num_str(profile.get("bridge_flow", 0.95)),
-        "thick_bridges": "1" if profile.get("thick_bridges", False) else "0",
-        "brim_type": brim_type,
+        "support_interface_top_layers": "2",
+        "bridge_flow": "0.95",
+        "thick_bridges": "0",
+        "brim_type": "outer_only" if brim_enabled else "no_brim",
         "brim_width": _num_str(brim_width),
         "skirt_loops": "0" if brim_enabled else "1",
         "nozzle_temperature_initial_layer": [str(nozzle_temp_init)],
@@ -413,55 +331,49 @@ def build_bambu_orca_config(profile: dict[str, Any]) -> str:
         "fan_min_speed": [str(profile.get("fan_min_percent", 100))],
         "fan_max_speed": [str(profile.get("fan_max_percent", 100))],
         "overhang_fan_speed": [str(profile.get("overhang_fan_percent", 100))],
-        "slow_down_for_layer_cooling": [
-            "1" if profile.get("slow_down_for_layer_cooling", True) else "0"
-        ],
+        "slow_down_for_layer_cooling": ["1"],
         "filament_max_volumetric_speed": [
             _num_str(profile.get("max_volumetric_speed_mm3s", 16.0))
         ],
-        "initial_layer_speed": str(profile.get("initial_layer_speed_mms", 50)),
-        "initial_layer_infill_speed": str(profile.get("initial_layer_infill_speed_mms", 80)),
-        "outer_wall_speed": str(profile.get("outer_wall_speed_mms", 120)),
-        "inner_wall_speed": str(profile.get("inner_wall_speed_mms", 180)),
-        "sparse_infill_speed": str(profile.get("sparse_infill_speed_mms", 200)),
-        "internal_solid_infill_speed": str(
-            profile.get("internal_solid_infill_speed_mms", 180)
-        ),
-        "top_surface_speed": str(profile.get("top_surface_speed_mms", 100)),
-        "bridge_speed": str(profile.get("bridge_speed_mms", 40)),
-        "support_speed": str(profile.get("support_speed_mms", 120)),
-        "travel_speed": str(profile.get("travel_speed_mms", 350)),
-        "enable_overhang_speed": "1" if profile.get("slow_down_overhangs", True) else "0",
-        "default_acceleration": str(profile.get("default_acceleration_mms2", 6000)),
-        "outer_wall_acceleration": str(profile.get("outer_wall_acceleration_mms2", 3000)),
-        "inner_wall_acceleration": str(profile.get("inner_wall_acceleration_mms2", 6000)),
-        "top_surface_acceleration": str(profile.get("top_surface_acceleration_mms2", 2000)),
-        "initial_layer_acceleration": str(profile.get("initial_layer_acceleration_mms2", 500)),
-        "travel_acceleration": str(profile.get("travel_acceleration_mms2", 10000)),
+        "initial_layer_speed": "50",
+        "initial_layer_infill_speed": "80",
+        "outer_wall_speed": "120",
+        "inner_wall_speed": "180",
+        "sparse_infill_speed": "200",
+        "internal_solid_infill_speed": "180",
+        "top_surface_speed": "100",
+        "bridge_speed": "40",
+        "support_speed": "120",
+        "travel_speed": "350",
+        "enable_overhang_speed": "1",
+        "default_acceleration": "6000",
+        "outer_wall_acceleration": "3000",
+        "inner_wall_acceleration": "6000",
+        "top_surface_acceleration": "2000",
+        "initial_layer_acceleration": "500",
+        "travel_acceleration": "10000",
         "retraction_length": [_num_str(profile.get("retraction_length_mm", 0.8))],
-        "retraction_speed": [str(profile.get("retraction_speed_mms", 30))],
-        "deretraction_speed": [str(profile.get("retraction_speed_mms", 30))],
-        "z_hop": [_num_str(profile.get("z_hop_mm", 0.4))],
+        "retraction_speed": ["30"],
+        "deretraction_speed": ["30"],
+        "z_hop": ["0.4"],
     }
     return json.dumps(config, indent=2) + "\n"
 
 
 def build_bambu_model_settings_config(
-    objects_meta: list[dict[str, Any]],
+    parts: list[tuple[str, str]],
     *,
     has_thumbnail: bool = False,
 ) -> str:
-    """Generate ``Metadata/model_settings.config`` for OrcaSlicer / Bambu Studio."""
-    if not objects_meta:
-        objects_meta = [{"id": 1, "name": "model", "transform": "1 0 0 0 1 0 0 0 1 128 128 0"}]
+    """Generate ``Metadata/model_settings.config`` for OrcaSlicer / Bambu Studio.
 
+    ``parts`` holds the name and transform of the objects with the IDs 1, 2, ...
+    """
     obj_blocks: list[str] = []
     model_instances: list[str] = []
     assemble_items: list[str] = []
-    for idx, obj in enumerate(objects_meta, start=1):
-        oid = int(obj.get("id", idx))
-        name = xml_escape(str(obj.get("name") or f"part_{oid}"))
-        transform = xml_escape(str(obj.get("transform") or "1 0 0 0 1 0 0 0 1 128 128 0"))
+    for oid, (raw_name, transform) in enumerate(parts, start=1):
+        name = xml_escape(raw_name)
         obj_blocks.append(
             f'  <object id="{oid}">\n'
             f'    <metadata key="name" value="{name}"/>\n'
@@ -507,124 +419,15 @@ def build_bambu_model_settings_config(
     )
 
 
-def _insert_before(xml: str, marker: str, insertion: str) -> str:
-    return xml.replace(marker, insertion + marker, 1)
-
-
 def _fmt_coord(val: float) -> str:
     rounded = round(val, 5) + 0.0
     text = f"{rounded:.5f}".rstrip("0").rstrip(".")
     return text or "0"
 
 
-def _prepare_3mf_objects_and_layout(
-    content: bytes,
-    project_name: str,
-    *,
-    bed_x_mm: float = 256.0,
-    bed_y_mm: float = 256.0,
-) -> tuple[bytes, list[dict[str, Any]]]:
-    """Split independent parts, ground each object to Z=0, and center on the build plate."""
-    default_meta = [{"id": 1, "name": project_name or "part_1", "transform": "1 0 0 0 1 0 0 0 1 0 0 0"}]
-    try:
-        xml = content.decode("utf-8")
-    except UnicodeDecodeError:
-        return content, default_meta
-
-    obj_matches = list(
-        re.finditer(r"<object\b[^>]*>\s*<mesh>.*?</mesh>\s*</object>", xml, flags=re.DOTALL)
-    )
-    if not obj_matches:
-        return content, default_meta
-    if len(obj_matches) > 1:
-        all_xs: list[float] = []
-        all_ys: list[float] = []
-        all_zs: list[float] = []
-        for om in obj_matches:
-            for vm in re.finditer(
-                r'<vertex\b[^>]*?\bx="([^"]+)"[^>]*?\by="([^"]+)"[^>]*?\bz="([^"]+)"',
-                om.group(0),
-            ):
-                try:
-                    all_xs.append(float(vm.group(1)))
-                    all_ys.append(float(vm.group(2)))
-                    all_zs.append(float(vm.group(3)))
-                except ValueError:
-                    pass
-        if all_xs and all_ys and all_zs:
-            assembly_cx = (min(all_xs) + max(all_xs)) * 0.5
-            assembly_cy = (min(all_ys) + max(all_ys)) * 0.5
-            assembly_min_z = min(all_zs)
-            plate_cx = bed_x_mm * 0.5
-            plate_cy = bed_y_mm * 0.5
-            shift_x = plate_cx - assembly_cx
-            shift_y = plate_cy - assembly_cy
-            shift_z = -assembly_min_z
-
-            existing_meta: list[dict[str, Any]] = []
-            new_build_items: list[str] = []
-            for idx, om in enumerate(obj_matches, start=1):
-                tag_head = om.group(0).split(">", 1)[0]
-                id_m = re.search(r'\bid="(\d+)"', tag_head)
-                name_m = re.search(r'\bname="([^"]*)"', tag_head)
-                oid = int(id_m.group(1)) if id_m else idx
-                oname = (
-                    xml_unescape(name_m.group(1))
-                    if name_m
-                    else f"{project_name or 'part'}_{oid}"
-                )
-                t_str = f"1 0 0 0 1 0 0 0 1 {_fmt_coord(shift_x)} {_fmt_coord(shift_y)} {_fmt_coord(shift_z)}"
-                existing_meta.append({"id": oid, "name": oname, "transform": t_str})
-                new_build_items.append(f'\t\t<item objectid="{oid}" transform="{t_str}" printable="1" />')
-
-            xml = re.sub(
-                r"<build\b[^>]*>.*?</build>",
-                "<build>\n" + "\n".join(new_build_items) + "\n\t</build>",
-                xml,
-                count=1,
-                flags=re.DOTALL,
-            )
-            return xml.encode("utf-8"), existing_meta
-        return content, default_meta
-
-    obj_block = obj_matches[0].group(0)
-    vert_tags = re.findall(r"<vertex\b[^>]*/\s*>", obj_block)
-    tri_matches = list(
-        re.finditer(
-            r'<triangle\b([^>]*?\bv1="(\d+)"[^>]*?\bv2="(\d+)"[^>]*?\bv3="(\d+)"[^>]*)/>',
-            obj_block,
-        )
-    )
-    if len(vert_tags) < 3 or len(tri_matches) < 1:
-        return content, default_meta
-
-    coords: list[tuple[float, float, float]] = []
-    coord_to_canon: dict[tuple[float, float, float], int] = {}
-    canon_idx: list[int] = []
-    for idx, vtag in enumerate(vert_tags):
-        xm = re.search(r'\bx="([^"]+)"', vtag)
-        ym = re.search(r'\by="([^"]+)"', vtag)
-        zm = re.search(r'\bz="([^"]+)"', vtag)
-        if not (xm and ym and zm):
-            return content, default_meta
-        try:
-            vx, vy, vz = float(xm.group(1)), float(ym.group(1)), float(zm.group(1))
-        except ValueError:
-            return content, default_meta
-        coords.append((vx, vy, vz))
-        key = (round(vx, 5) + 0.0, round(vy, 5) + 0.0, round(vz, 5) + 0.0)
-        canon = coord_to_canon.setdefault(key, idx)
-        canon_idx.append(canon)
-
-    n_verts = len(vert_tags)
-    tris: list[tuple[int, int, int, str]] = []
-    for tm in tri_matches:
-        v1, v2, v3 = int(tm.group(2)), int(tm.group(3)), int(tm.group(4))
-        if v1 >= n_verts or v2 >= n_verts or v3 >= n_verts:
-            return content, default_meta
-        tris.append((v1, v2, v3, tm.group(0)))
-
-    parent = list(range(len(tris)))
+def _connected_groups(count: int, pairs: Iterable[tuple[int, int]]) -> list[list[int]]:
+    """Group ``range(count)`` by the connections in ``pairs``, in ascending order."""
+    parent = list(range(count))
 
     def find(i: int) -> int:
         while parent[i] != i:
@@ -632,249 +435,148 @@ def _prepare_3mf_objects_and_layout(
             i = parent[i]
         return i
 
-    def union(i: int, j: int) -> None:
-        ri, rj = find(i), find(j)
-        if ri != rj:
-            parent[ri] = rj
+    for a, b in pairs:
+        parent[find(a)] = find(b)
+    groups: dict[int, list[int]] = {}
+    for i in range(count):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
 
-    edge_map: dict[tuple[int, int], int] = {}
-    for t_idx, (v1, v2, v3, _) in enumerate(tris):
-        c1, c2, c3 = canon_idx[v1], canon_idx[v2], canon_idx[v3]
-        for a, b in ((c1, c2), (c2, c3), (c3, c1)):
-            edge = (a, b) if a <= b else (b, a)
-            prev = edge_map.get(edge)
-            if prev is None:
-                edge_map[edge] = t_idx
-            else:
-                union(prev, t_idx)
 
-    raw_components: dict[int, list[int]] = {}
-    for t_idx in range(len(tris)):
-        raw_components.setdefault(find(t_idx), []).append(t_idx)
-
-    # Merge components whose 2D XY bounding boxes overlap so nested or
-    # print-in-place sub-components keep their relative Z clearances intact.
-    if len(raw_components) > 1:
-        comp_roots = list(raw_components.keys())
-        comp_xy_bounds: dict[int, tuple[float, float, float, float]] = {}
-        for root, tri_list in raw_components.items():
-            v_indices = {v for t_i in tri_list for v in tris[t_i][:3]}
-            xs = [coords[v][0] for v in v_indices]
-            ys = [coords[v][1] for v in v_indices]
-            comp_xy_bounds[root] = (min(xs), max(xs), min(ys), max(ys))
-        for i, r1 in enumerate(comp_roots):
-            x0_a, x1_a, y0_a, y1_a = comp_xy_bounds[r1]
-            for r2 in comp_roots[i + 1 :]:
-                x0_b, x1_b, y0_b, y1_b = comp_xy_bounds[r2]
-                if (
-                    x0_a < x1_b - 1e-3
-                    and x1_a > x0_b + 1e-3
-                    and y0_a < y1_b - 1e-3
-                    and y1_a > y0_b + 1e-3
-                ):
-                    union(r1, r2)
-
-    components: dict[int, list[int]] = {}
-    for t_idx in range(len(tris)):
-        components.setdefault(find(t_idx), []).append(t_idx)
-
-    all_used_verts = {v for v1, v2, v3, _ in tris for v in (v1, v2, v3)}
-    all_xs = [coords[v][0] for v in all_used_verts]
-    all_ys = [coords[v][1] for v in all_used_verts]
-    assembly_cx = (min(all_xs) + max(all_xs)) * 0.5
-    assembly_cy = (min(all_ys) + max(all_ys)) * 0.5
-    plate_cx = bed_x_mm * 0.5
-    plate_cy = bed_y_mm * 0.5
-
-    safe_prefix = xml_escape(project_name or "part")
-    multi_part = len(components) > 1
-    new_objects: list[str] = []
-    build_items: list[str] = []
-    objects_meta: list[dict[str, Any]] = []
-
-    for obj_id, tri_indices in enumerate(components.values(), start=1):
-        used_verts = sorted({v for t_i in tri_indices for v in tris[t_i][:3]})
-        remap = {old_v: new_v for new_v, old_v in enumerate(used_verts)}
-        xs = [coords[v][0] for v in used_verts]
-        ys = [coords[v][1] for v in used_verts]
-        zs = [coords[v][2] for v in used_verts]
-        comp_cx = (min(xs) + max(xs)) * 0.5
-        comp_cy = (min(ys) + max(ys)) * 0.5
-        comp_min_z = min(zs)
-
-        comp_vert_lines = "\n".join(
-            f'\t\t\t\t\t<vertex x="{_fmt_coord(coords[old_v][0] - comp_cx)}" '
-            f'y="{_fmt_coord(coords[old_v][1] - comp_cy)}" '
-            f'z="{_fmt_coord(coords[old_v][2] - comp_min_z)}" />'
-            for old_v in used_verts
-        )
-        comp_tri_lines_list: list[str] = []
-        for t_i in tri_indices:
-            v1, v2, v3, raw_tag = tris[t_i]
-            updated = re.sub(r'\bv1="\d+"', f'v1="{remap[v1]}"', raw_tag, count=1)
-            updated = re.sub(r'\bv2="\d+"', f'v2="{remap[v2]}"', updated, count=1)
-            updated = re.sub(r'\bv3="\d+"', f'v3="{remap[v3]}"', updated, count=1)
-            comp_tri_lines_list.append(f"\t\t\t\t\t{updated}")
-        comp_tri_lines = "\n".join(comp_tri_lines_list)
-
-        obj_name_raw = f"{project_name or 'part'}_part_{obj_id}" if multi_part else (project_name or "part_1")
-        obj_name_escaped = f"{safe_prefix}_part_{obj_id}" if multi_part else safe_prefix
-        tx = plate_cx + (comp_cx - assembly_cx)
-        ty = plate_cy + (comp_cy - assembly_cy)
-        transform_str = f"1 0 0 0 1 0 0 0 1 {_fmt_coord(tx)} {_fmt_coord(ty)} 0"
-
-        new_objects.append(
-            f'\t\t<object id="{obj_id}" name="{obj_name_escaped}" type="model">\n'
-            f"\t\t\t<mesh>\n"
-            f"\t\t\t\t<vertices>\n{comp_vert_lines}\n\t\t\t\t</vertices>\n"
-            f"\t\t\t\t<triangles>\n{comp_tri_lines}\n\t\t\t\t</triangles>\n"
-            f"\t\t\t</mesh>\n"
-            f"\t\t</object>"
-        )
-        build_items.append(
-            f'\t\t<item objectid="{obj_id}" transform="{transform_str}" printable="1" />'
-        )
-        objects_meta.append(
-            {
-                "id": obj_id,
-                "name": obj_name_raw,
-                "transform": transform_str,
-            }
-        )
-
-    start, end = obj_matches[0].span()
-    xml = xml[:start] + "\n".join(new_objects) + xml[end:]
-    xml = re.sub(
-        r"<build\b[^>]*>.*?</build>",
-        "<build>\n" + "\n".join(build_items) + "\n\t</build>",
-        xml,
-        count=1,
-        flags=re.DOTALL,
+def _split_parts(points: np.ndarray, faces: np.ndarray) -> list[np.ndarray]:
+    """Return the triangles of each part that can be printed on its own."""
+    # Triangles that share an edge form one body.
+    edges = np.sort(faces[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+    owners = np.repeat(np.arange(len(faces)), 3)
+    order = np.lexsort(edges.T)
+    edges, owners = edges[order], owners[order]
+    shared = (edges[1:] == edges[:-1]).all(axis=1)
+    bodies = _connected_groups(
+        len(faces), zip(owners[:-1][shared].tolist(), owners[1:][shared].tolist())
     )
-    return xml.encode("utf-8"), objects_meta
-
-
-def enrich_3mf_archive(
-    base_3mf_path: Path,
-    output_path: Path,
-    *,
-    profile: dict[str, Any] | None,
-    project_name: str,
-    thumbnail: bytes | None,
-) -> None:
-    """Write ``base_3mf_path`` plus slicer configs, core metadata and thumbnail to ``output_path``.
-
-    ``profile`` must already be sanitized (see ``sanitize_print_profile``).
-    """
-    with tempfile.NamedTemporaryFile(
-        dir=output_path.parent, prefix=".tmp_enrich_", suffix=".3mf", delete=False
-    ) as tmp:
-        temp_file = Path(tmp.name)
-
-    bed_x = float(profile.get("bed_x_mm", 256.0)) if profile else 256.0
-    bed_y = float(profile.get("bed_y_mm", 256.0)) if profile else 256.0
-
-    added: dict[str, bytes] = {}
-    if profile:
-        added[PRUSA_CONFIG_ENTRY] = build_prusa_slicer_config(profile).encode("utf-8")
-        added[BAMBU_CONFIG_ENTRY] = build_bambu_orca_config(profile).encode("utf-8")
-        added[SLICE_INFO_ENTRY] = build_bambu_slice_info_config().encode("utf-8")
-        added[PROFILE_ENTRY] = (json.dumps(profile, indent=2) + "\n").encode("utf-8")
-    if thumbnail:
-        added[THUMBNAIL_ENTRY] = thumbnail
-    content_types = {"config": "text/plain", "json": "application/json"} if profile else {}
-    if thumbnail:
-        content_types["png"] = "image/png"
-
-    reserved_names = set(added) | ({MODEL_SETTINGS_ENTRY} if profile else set())
-    objects_meta: list[dict[str, Any]] = []
-
-    try:
-        with zipfile.ZipFile(base_3mf_path, "r") as zin, zipfile.ZipFile(
-            temp_file, "w", compression=zipfile.ZIP_DEFLATED
-        ) as zout:
-            for item in zin.infolist():
-                # Duplicate central-directory names break slicer OPC readers.
-                if item.filename in reserved_names:
-                    continue
-                content = zin.read(item.filename)
-                if item.filename == "3D/3dmodel.model":
-                    content, objects_meta = _prepare_3mf_objects_and_layout(
-                        content,
-                        project_name,
-                        bed_x_mm=bed_x,
-                        bed_y_mm=bed_y,
-                    )
-                    if profile:
-                        content = _with_core_metadata(content, project_name, profile)
-                elif item.filename == "[Content_Types].xml":
-                    xml = content.decode("utf-8")
-                    extra = "".join(
-                        f'\t<Default Extension="{ext}" ContentType="{ctype}" />\n'
-                        for ext, ctype in content_types.items()
-                        if f'Extension="{ext}"' not in xml
-                    )
-                    content = _insert_before(xml, "</Types>", extra).encode("utf-8")
-                elif item.filename == "_rels/.rels" and thumbnail:
-                    xml = content.decode("utf-8")
-                    if _THUMBNAIL_REL_TYPE not in xml:
-                        rel = (
-                            f'\t<Relationship Type="{_THUMBNAIL_REL_TYPE}" '
-                            f'Target="/{THUMBNAIL_ENTRY}" Id="rel-cad-thumbnail" />\n'
-                        )
-                        xml = _insert_before(xml, "</Relationships>", rel)
-                    content = xml.encode("utf-8")
-                zout.writestr(item, content)
-            if profile:
-                added[MODEL_SETTINGS_ENTRY] = build_bambu_model_settings_config(
-                    objects_meta, has_thumbnail=bool(thumbnail)
-                ).encode("utf-8")
-            for name, data in added.items():
-                zout.writestr(name, data)
-        temp_file.replace(output_path)
-    finally:
-        temp_file.unlink(missing_ok=True)
-
-
-def _with_core_metadata(content: bytes, project_name: str, profile: dict[str, Any]) -> bytes:
-    """Replace Title/Application/Designer/Description/Printer/BambuStudio:3mfVersion ``<metadata>``."""
-    xml = content.decode("utf-8")
-    xml = re.sub(
-        r'\s*<metadata\s+name="(Title|Application|Designer|Description|Printer|BambuStudio:3mfVersion)"(?:\s[^>]*?/>|(?:\s[^>]*?(?<!/))?>.*?</metadata>)',
-        "",
-        xml,
-        flags=re.DOTALL,
+    # Bodies whose XY boxes overlap stay one part, so that nested or
+    # print-in-place bodies keep their relative Z clearances.
+    low = np.array([points[faces[body], :2].min(axis=(0, 1)) for body in bodies])
+    high = np.array([points[faces[body], :2].max(axis=(0, 1)) for body in bodies])
+    overlaps = (
+        (i, int(j))
+        for i in range(len(bodies))
+        for j in np.flatnonzero(((low[i] < high - 1e-3) & (high[i] > low + 1e-3)).all(axis=1))
     )
-    hardware_parts = []
-    printer_name = profile.get("printer_model")
-    if printer_name:
-        hardware_parts.append(f"Printer: {printer_name}")
+    return [
+        faces[np.sort(np.concatenate([bodies[i] for i in group]))]
+        for group in _connected_groups(len(bodies), overlaps)
+    ]
+
+
+def _core_metadata(project_name: str, profile: dict[str, Any]) -> str:
+    """Return the ``<metadata>`` elements of the model."""
+    description = f"Material: {profile['material']}"
+    hardware = []
+    if profile.get("printer_model"):
+        hardware.append(f"Printer: {profile['printer_model']}")
     if profile.get("nozzle_diameter_mm"):
-        hardware_parts.append(f"Nozzle: {profile['nozzle_diameter_mm']} mm")
-    hw_info = f" | {' '.join(hardware_parts)}" if hardware_parts else ""
-    description = (
-        f"Material: {profile['material']} | Category: {profile['part_category']}{hw_info} | "
-        f"{profile['rationale']}"
-    ).strip(" |")
-    meta: dict[str, str] = {
+        hardware.append(f"Nozzle: {profile['nozzle_diameter_mm']} mm")
+    if hardware:
+        description += f" | {' '.join(hardware)}"
+    meta = {
         "Title": project_name,
         "Application": f"BambuStudio-{_BAMBU_STUDIO_VERSION}",
         "BambuStudio:3mfVersion": "1",
         "Designer": "Local AI CAD Agent",
         "Description": description,
+        "Printer": str(profile.get("printer_model") or ""),
     }
-    if printer_name:
-        meta["Printer"] = str(printer_name)
-    tags = "".join(
-        f'\t<metadata name="{name}">{xml_escape(value)}</metadata>\n' for name, value in meta.items()
+    return "".join(
+        f'\t<metadata name="{name}">{xml_escape(value)}</metadata>\n' for name, value in meta.items() if value
     )
-    # 3MF core spec: <metadata> elements precede <resources>.
-    match = re.search(r"<resources[\s/>]", xml)
-    if match:
-        xml = xml[: match.start()] + tags + xml[match.start() :]
-    else:
-        xml = _insert_before(xml, "</model>", tags)
-    return xml.encode("utf-8")
+
+
+def write_3mf(
+    stl_path: Path,
+    target: Path,
+    *,
+    profile: dict[str, Any] | None,
+    project_name: str,
+    thumbnail: bytes | None,
+) -> None:
+    """Package the mesh of a verified STL file with slicer configs and a thumbnail.
+
+    Separate parts become separate objects. Each stands on Z=0, and together they
+    are centred on the bed. ``profile`` comes from ``print_advisor.build_print_profile``.
+    """
+    vertices, triangles = load_stl(stl_path)
+    # Weld vertices that the output would write as the same point.
+    points, index = np.unique(np.round(vertices, 5) + 0.0, axis=0, return_inverse=True)
+    faces = index.reshape(-1)[triangles]
+    a, b, c = faces.T
+    faces = faces[(a != b) & (b != c) & (a != c)]
+    if not len(faces):
+        raise ValueError("The generated preview contains no triangles.")
+
+    used = points[np.unique(faces)]
+    centre = (used.min(axis=0) + used.max(axis=0)) / 2
+    bed_x = float(profile["bed_x_mm"]) if profile else 256.0
+    bed_y = float(profile["bed_y_mm"]) if profile else 256.0
+    split = _split_parts(points, faces)
+    parts: list[tuple[str, str]] = []
+    objects: list[str] = []
+    items: list[str] = []
+    for number, part_faces in enumerate(split, start=1):
+        name = f"{project_name}_part_{number}" if len(split) > 1 else project_name
+        kept, local = np.unique(part_faces, return_inverse=True)
+        corners = points[kept]
+        origin = (corners.min(axis=0) + corners.max(axis=0)) / 2
+        origin[2] = corners[:, 2].min()
+        shift_x = _fmt_coord(bed_x / 2 + origin[0] - centre[0])
+        shift_y = _fmt_coord(bed_y / 2 + origin[1] - centre[1])
+        transform = f"1 0 0 0 1 0 0 0 1 {shift_x} {shift_y} 0"
+        parts.append((name, transform))
+        objects.append(_OBJECT_XML.format(
+            id=number,
+            name=xml_escape(name),
+            vertices="\n".join(
+                f'\t\t\t\t\t<vertex x="{_fmt_coord(x)}" y="{_fmt_coord(y)}" z="{_fmt_coord(z)}" />'
+                for x, y, z in (corners - origin).tolist()
+            ),
+            triangles="\n".join(
+                f'\t\t\t\t\t<triangle v1="{i}" v2="{j}" v3="{k}" />'
+                for i, j, k in local.reshape(-1, 3).tolist()
+            ),
+        ))
+        items.append(f'\t\t<item objectid="{number}" transform="{transform}" printable="1" />')
+
+    entries: dict[str, str | bytes] = {
+        "[Content_Types].xml": _CONTENT_TYPES_XML,
+        "_rels/.rels": _RELS_XML.format(thumbnail=_THUMBNAIL_REL_XML if thumbnail else ""),
+        "3D/3dmodel.model": _MODEL_XML.format(
+            metadata=_core_metadata(project_name, profile) if profile else "",
+            objects="\n".join(objects),
+            items="\n".join(items),
+        ),
+    }
+    if profile:
+        entries[PRUSA_CONFIG_ENTRY] = build_prusa_slicer_config(profile)
+        entries[BAMBU_CONFIG_ENTRY] = build_bambu_orca_config(profile)
+        entries[SLICE_INFO_ENTRY] = build_bambu_slice_info_config()
+        entries[PROFILE_ENTRY] = json.dumps(profile, indent=2) + "\n"
+        entries[MODEL_SETTINGS_ENTRY] = build_bambu_model_settings_config(
+            parts, has_thumbnail=bool(thumbnail)
+        )
+    if thumbnail:
+        entries[THUMBNAIL_ENTRY] = thumbnail
+
+    with tempfile.NamedTemporaryFile(
+        dir=target.parent, prefix=".tmp_", suffix=".3mf", delete=False
+    ) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        with zipfile.ZipFile(temporary_path, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, content in entries.items():
+                archive.writestr(name, content)
+        temporary_path.replace(target)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def _cached(path: Path) -> bool:
@@ -980,19 +682,17 @@ def export_project_model(
     project_dir: Path,
     fmt: str,
     *,
-    timeout_seconds: int = 120,
     print_profile: dict[str, Any] | None = None,
 ) -> Path:
     """Export the project model to the specified format with caching.
 
     3MF exports embed ``render.png`` as the package thumbnail and, when
-    ``print_profile`` (already sanitized) is given, slicer configs for
+    ``print_profile`` (see ``build_print_profile``) is given, slicer configs for
     PrusaSlicer and Bambu Studio / OrcaSlicer.
 
     Returns the path to the exported file on disk.
     Raises ValueError for unsupported formats or empty models.
-    Raises FileNotFoundError for missing model files.
-    Raises RuntimeError if external conversion fails.
+    Raises FileNotFoundError for a missing or not yet built model.
     """
     fmt = fmt.lower().strip()
     if fmt not in SUPPORTED_EXPORT_FORMATS:
@@ -1010,112 +710,32 @@ def export_project_model(
 
     model_sha256 = compute_model_sha256(project_dir) or hashlib.sha256(model_path.read_bytes()).hexdigest()
 
+    # STL and 3MF both come from the built and verified mesh.
     preview_path = project_dir / "preview.stl"
+    if not preview_path.is_file():
+        raise FileNotFoundError("No preview has been generated.")
+    if preview_path.stat().st_size == 0:
+        raise ValueError("The generated preview is empty.")
+    _ensure_preview_matches_model(project_dir, model_sha256)
     if fmt == "stl":
-        if not preview_path.is_file():
-            raise FileNotFoundError("No preview has been generated.")
-        if preview_path.stat().st_size == 0:
-            raise ValueError("The generated preview is empty.")
-        _ensure_preview_matches_model(project_dir, model_sha256)
         return preview_path
 
     exports_dir = project_dir / ".cad-agent" / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
     _prune_stale_exports(exports_dir, model_sha256)
-    base_file = exports_dir / f"{model_sha256}.3mf"
-
-    if not _cached(base_file):
-        _run_openscad_export(model_path, base_file, exports_dir, model_sha256, timeout_seconds)
-
     thumbnail = _resolve_3mf_thumbnail(project_dir, exports_dir, model_sha256)
-    variant = hashlib.sha256(
-        b"3mf_v4:" + json.dumps(print_profile, sort_keys=True).encode("utf-8") + (thumbnail or b"")
-    ).hexdigest()[:16]
-    enriched_file = exports_dir / f"{model_sha256}_{variant}.3mf"
-    if not _cached(enriched_file):
-        enrich_3mf_archive(
-            base_file,
-            enriched_file,
+    # Everything the file is made of, and the version of its format.
+    variant = hashlib.sha256(b"3mf_v6")
+    variant.update(json.dumps([project_dir.name, print_profile], sort_keys=True).encode("utf-8"))
+    variant.update(preview_path.read_bytes())
+    variant.update(thumbnail or b"")
+    target = exports_dir / f"{model_sha256}_{variant.hexdigest()[:16]}.3mf"
+    if not _cached(target):
+        write_3mf(
+            preview_path,
+            target,
             profile=print_profile,
             project_name=project_dir.name,
             thumbnail=thumbnail,
         )
-    return enriched_file
-
-
-def _run_openscad_export(
-    model_path: Path, target: Path, exports_dir: Path, model_sha256: str, timeout_seconds: int
-) -> None:
-    openscad_bin = find_openscad()
-    if not openscad_bin:
-        raise RuntimeError("OpenSCAD executable not found on server.")
-
-    with tempfile.NamedTemporaryFile(
-        dir=exports_dir,
-        prefix=f".tmp_{model_sha256}_",
-        suffix=target.suffix,
-        delete=False,
-    ) as tmp:
-        temp_file = Path(tmp.name)
-
-    project_dir = model_path.parent.resolve()
-    try:
-        temp_file.resolve().relative_to(project_dir)
-        model_path.resolve().relative_to(project_dir)
-        in_workspace = True
-    except ValueError:
-        in_workspace = False
-
-    scad_args: list[str] = ["-o", str(temp_file.resolve())]
-    if _supports_manifold():
-        scad_args.append("--enable=manifold")
-    scad_args.append(str(model_path.resolve()))
-
-    seccomp_fd: int | None = None
-    try:
-        with acquire_build_slot(timeout=timeout_seconds * 2):
-            if _BWRAP and in_workspace:
-                cmd, seccomp_fd = sandbox_command(
-                    project_dir,
-                    scad_args,
-                    writable=True,
-                    timeout_seconds=timeout_seconds,
-                    executable="openscad",
-                )
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                    cwd=str(project_dir),
-                    pass_fds=(seccomp_fd,),
-                )
-            else:
-                fallback_env = (
-                    {**os.environ, "OPENSCADPATH": str(OPENSCAD_LIBRARY_DIR)}
-                    if OPENSCAD_LIBRARY_DIR.is_dir()
-                    else None
-                )
-                proc = subprocess.run(
-                    [openscad_bin, *scad_args],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                    cwd=str(project_dir) if in_workspace else None,
-                    env=fallback_env,
-                )
-            if proc.returncode != 0 or not _cached(temp_file):
-                err_msg = (proc.stderr or proc.stdout).strip()
-                raise RuntimeError(f"OpenSCAD export failed:\n{err_msg or 'No output produced.'}")
-            temp_file.replace(target)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"OpenSCAD export to {target.suffix[1:]} timed out.") from exc
-    finally:
-        if seccomp_fd is not None:
-            try:
-                os.close(seccomp_fd)
-            except OSError:
-                pass
-        temp_file.unlink(missing_ok=True)
+    return target

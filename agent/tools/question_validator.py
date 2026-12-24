@@ -156,21 +156,15 @@ class QuestionValidator:
             return QuestionValidator._is_valid_number_with_unit(answer)
         return bool(answer.strip())
 
-    # Optional "%" prefix (e.g. "%20"), one dot/comma decimal number, optional unit suffix.
+    # Optional "%" prefix (e.g. "%20"), one dot/comma decimal number, optional unit:
+    # any single word without digits ("mm", "V", "°C", "rpm").
     _NUMBER_UNIT_RE = re.compile(
         r"^\s*(?:%\s*)?([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:[eE][+-]?\d+)?)\s*([^\d\s]+)?\s*$"
-    )
-    _VALID_UNITS = frozenset(
-        {
-            "mm", "cm", "m", "in", "inch", "inches", '"',
-            "deg", "degree", "degrees", "°", "derece", "rad",
-            "%", "adet", "pcs", "x", "g", "kg", "ml", "l",
-        }
     )
 
     @classmethod
     def _is_valid_number_with_unit(cls, value: str) -> bool:
-        """Accept a finite number (dot or comma decimal) with optional common unit."""
+        """Accept a finite number (dot or comma decimal) with an optional unit."""
         if not isinstance(value, str):
             return False
         match = cls._NUMBER_UNIT_RE.match(value)
@@ -180,9 +174,4 @@ class QuestionValidator:
             number = float(match.group(1).replace(",", "."))
         except ValueError:
             return False
-        if not math.isfinite(number):
-            return False
-        unit = match.group(2)
-        if unit:
-            return unit.casefold() in cls._VALID_UNITS
-        return True
+        return math.isfinite(number)

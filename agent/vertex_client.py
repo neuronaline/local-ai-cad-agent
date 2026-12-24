@@ -14,6 +14,7 @@ from typing import Any
 from agent.gcloud_auth import gcloud_auth
 from agent.llm_base import (
     ChatCompletionsClient,
+    LLMHTTPError,
     RequestCancelled,
     _response_text,
     is_continuation_messages,
@@ -174,17 +175,14 @@ class VertexClient(ChatCompletionsClient):
         return payload
 
     def _post(self, payload: dict[str, Any], headers: dict[str, str]) -> Any:
-        timeout = (
-            self.settings.gemini_timeout_seconds
-            if self._use_gemini_config
-            else self.settings.vertex_timeout_seconds
-        )
+        timeout = self._timeout_seconds()
         # Always inject current access token dynamically for each attempt
         current_token = self._api_key()
         active_headers = {**headers, "Authorization": f"Bearer {current_token}"}
         endpoint_url = self._endpoint()
         try:
             response = post_with_cancel(
+                connection=self._connection,
                 url=endpoint_url,
                 payload=payload,
                 headers=active_headers,
@@ -217,6 +215,7 @@ class VertexClient(ChatCompletionsClient):
                     fresh_token = gcloud_auth.get_access_token(force_refresh=True)
                     active_headers = {**headers, "Authorization": f"Bearer {fresh_token}"}
                     response = post_with_cancel(
+                        connection=self._connection,
                         url=endpoint_url,
                         payload=payload,
                         headers=active_headers,
@@ -246,9 +245,11 @@ class VertexClient(ChatCompletionsClient):
                     pass
                 project = self._resolved_project()
                 err_detail = f": {body}" if body else ""
-                raise RuntimeError(
-                    f"Vertex AI authentication failed (401 Unauthorized) for project '{project}'{err_detail}. "
-                    "Please verify your credentials using 'gcloud auth login' and check project permissions."
+                raise LLMHTTPError(
+                    self._provider_label,
+                    401,
+                    f"Vertex AI authentication failed for project '{project}'{err_detail}. "
+                    "Please verify your credentials using 'gcloud auth login' and check project permissions.",
                 )
 
         # Many Gemini 3+ preview/frontier models on Vertex AI are provisioned exclusively
@@ -264,6 +265,7 @@ class VertexClient(ChatCompletionsClient):
             except Exception:
                 pass
             response = post_with_cancel(
+                connection=self._connection,
                 url=self._endpoint(location_override="global"),
                 payload=payload,
                 headers=active_headers,

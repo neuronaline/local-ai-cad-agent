@@ -7,7 +7,7 @@ stay thin and behave identically.
 """
 from __future__ import annotations
 
-import atexit
+import contextlib
 import json
 import logging
 import os
@@ -31,32 +31,17 @@ from agent.prompt import (
     NUDGE_OMITTED_TOOL_IMAGES_SUFFIX,
     TOOL_IMAGE_PROMPT,
 )
+from agent.providers import find_provider
 from agent.settings import Settings, canonical_provider
 
 _LOG = logging.getLogger(__name__)
 
-PROVIDER_LABELS = {
-    "openrouter": "OpenRouter",
-    "openai": "OpenAI",
-    "ollama": "Ollama",
-    "gemini": "Google AI Studio",
-    "google": "Google AI Studio",
-    "aistudio": "Google AI Studio",
-    "google_ai_studio": "Google AI Studio",
-    "google-ai-studio": "Google AI Studio",
-    "ai_studio": "Google AI Studio",
-    "vertex": "Google Cloud Vertex AI (gcloud)",
-    "gcloud": "Google Cloud Vertex AI (gcloud)",
-    "mimo": "Xiaomi MiMo",
-    "xiaomi": "Xiaomi MiMo",
-    "xiaomi_mimo": "Xiaomi MiMo",
-    "xiaomi-mimo": "Xiaomi MiMo",
-    "xiaomi mimo": "Xiaomi MiMo",
-}
+# Loading the certificates is slow, so all connections share one context.
+_SSL_CONTEXT = httpx.create_ssl_context()
 
 
-def _build_http_client() -> httpx.Client:
-    """Create the shared HTTP/1.1 streaming client with TCP keep-alive enabled.
+def _build_transport() -> httpx.HTTPTransport:
+    """Build a single-connection HTTP/1.1 transport with TCP keep-alive enabled.
 
     Long reasoning turns (e.g. ``reasoning_effort="high"``) and server-buffered
     tool call payloads (such as 300+ line OpenSCAD ``write_file`` arguments)
@@ -69,7 +54,7 @@ def _build_http_client() -> httpx.Client:
     avoiding ``httpcore`` HTTP/2 multiplexed stream read-lock contention when
     a background reader thread is interrupted.
     """
-    limits = httpx.Limits(max_keepalive_connections=20, max_connections=50)
+    limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
     socket_options: list[tuple[int, int, int]] = [
         (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
     ]
@@ -80,23 +65,45 @@ def _build_http_client() -> httpx.Client:
     if hasattr(socket, "TCP_KEEPCNT"):
         socket_options.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 6))
     try:
-        transport = httpx.HTTPTransport(
-            http2=False,
-            limits=limits,
-            socket_options=socket_options,
+        return httpx.HTTPTransport(
+            verify=_SSL_CONTEXT, http2=False, limits=limits, socket_options=socket_options
         )
-        return httpx.Client(transport=transport, timeout=None)
     except TypeError:
-        return httpx.Client(http2=False, limits=limits, timeout=None)
-
-
-# Module-level HTTP client for streaming Chat Completions.
-_HTTP_CLIENT: httpx.Client = _build_http_client()
-atexit.register(_HTTP_CLIENT.close)
+        return httpx.HTTPTransport(verify=_SSL_CONTEXT, http2=False, limits=limits)
 
 
 class RequestCancelled(RuntimeError):
     """Raised when the local agent stops an in-flight LLM request."""
+
+
+class LLMHTTPError(RuntimeError):
+    """The provider answered with an HTTP error status."""
+
+    def __init__(
+        self,
+        provider_label: str,
+        status_code: int,
+        body: str,
+        *,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(f"{provider_label} {status_code}: {body}")
+        self.provider_label = provider_label
+        self.status_code = status_code
+        self.body = body
+        self.retry_after = retry_after
+
+    @property
+    def detail(self) -> str:
+        """The provider's own message, taken out of its JSON body when possible."""
+        try:
+            data = json.loads(self.body)
+        except ValueError:
+            return self.body
+        inner = data.get("error", data) if isinstance(data, dict) else data
+        if isinstance(inner, dict):
+            return str(inner.get("message") or self.body)
+        return str(inner)
 
 
 class StreamResponseError(RuntimeError):
@@ -210,7 +217,7 @@ def extract_text_tool_calls(
                 re.DOTALL,
             )
         )
-        for idx, fm in enumerate(func_matches):
+        for fm in func_matches:
             tool_name = fm.group(1).strip()
             body = fm.group(2)
             args: dict[str, Any] = {}
@@ -237,7 +244,7 @@ def extract_text_tool_calls(
                     args[k] = v
             extracted_calls.append(
                 {
-                    "id": f"call_text_{idx}",
+                    "id": f"call_{uuid.uuid4().hex[:12]}",
                     "type": "function",
                     "function": {
                         "name": tool_name,
@@ -276,7 +283,7 @@ def extract_text_tool_calls(
                     call_args = data.get("arguments", data.get("args", {}))
                     extracted_calls.append(
                         {
-                            "id": f"call_tc_{len(extracted_calls)}",
+                            "id": f"call_{uuid.uuid4().hex[:12]}",
                             "type": "function",
                             "function": {
                                 "name": data["name"],
@@ -314,7 +321,7 @@ def extract_text_tool_calls(
                         call_args = item.get("arguments", {})
                         extracted_calls.append(
                             {
-                                "id": f"call_tc_{len(extracted_calls)}",
+                                "id": f"call_{uuid.uuid4().hex[:12]}",
                                 "type": "function",
                                 "function": {
                                     "name": item["name"],
@@ -494,6 +501,8 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         item = deepcopy(original)
         item.pop("synthetic", None)
         item.pop("continuation", None)
+        if item.get("role") == "user":
+            item.pop("id", None)  # the app's own message ID
         if item.get("role") == "system" and isinstance(item.get("content"), str):
             system_messages.append(item)
         else:
@@ -858,14 +867,13 @@ def _is_image_rejection(response: Any) -> bool:
     if response.status_code not in {400, 404}:
         return False
     body = _response_text(response).lower()
-    return any(
+    return bool(re.search(r"\bvision\b", body)) or any(
         marker in body
         for marker in (
             "image_url",
             "image input",
             "image inputs",
             "image content",
-            "vision",
             "multimodal",
             "does not support image",
             "does not support images",
@@ -874,12 +882,9 @@ def _is_image_rejection(response: Any) -> bool:
     )
 
 
-def retry_delay(response: Any | None, attempt: int, status_code: int | None = None) -> float:
-    """Honor ``Retry-After`` or server body hints when present; use jittered backoff for 429."""
-    code = status_code
+def requested_retry_delay(response: Any | None) -> float | None:
+    """Return the wait the provider asked for in ``Retry-After`` or in the body."""
     if response is not None:
-        if code is None:
-            code = getattr(response, "status_code", None)
         headers = getattr(response, "headers", None)
         if isinstance(headers, dict) or hasattr(headers, "get"):
             retry_after = headers.get("Retry-After")
@@ -913,6 +918,15 @@ def retry_delay(response: Any | None, attempt: int, status_code: int | None = No
                     return max(0.0, float(match.group(1)))
         except Exception:
             pass
+    return None
+
+
+def retry_delay(response: Any | None, attempt: int, status_code: int | None = None) -> float:
+    """Honor ``Retry-After`` or server body hints when present; use jittered backoff for 429."""
+    requested = requested_retry_delay(response)
+    if requested is not None:
+        return requested
+    code = status_code if status_code is not None else getattr(response, "status_code", None)
 
     if code == 429:
         base = 3.0
@@ -922,8 +936,47 @@ def retry_delay(response: Any | None, attempt: int, status_code: int | None = No
     return float(2**attempt)
 
 
+class StreamConnection:
+    """One HTTP connection that another thread can cut."""
+
+    def __init__(self) -> None:
+        self._client = httpx.Client(transport=_build_transport(), timeout=None)
+        self._network_stream: Any | None = None
+
+    def send(
+        self,
+        stop_event: threading.Event | None,
+        method: str,
+        url: str,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        def trace(name: str, info: dict[str, Any]) -> None:
+            # Refuse only while connecting. Raising during cleanup would leak the connection slot.
+            if name.startswith("connection.") and stop_event is not None and stop_event.is_set():
+                raise RequestCancelled("LLM request cancelled.")
+            stream = info.get("return_value")
+            if hasattr(stream, "get_extra_info"):
+                self._network_stream = stream
+
+        request = self._client.build_request(method, url, extensions={"trace": trace}, **kwargs)
+        return self._client.send(request, stream=True)
+
+    def abort(self) -> None:
+        """Wake a thread that waits on the socket. Closing the client would not."""
+        stream = self._network_stream
+        sock = stream.get_extra_info("socket") if stream is not None else None
+        if sock is not None:
+            # Not sock.shutdown(): on TLS sockets that also discards state the reader still uses.
+            with contextlib.suppress(OSError):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+    def close(self) -> None:
+        self._client.close()
+
+
 def post_with_cancel(
     *,
+    connection: StreamConnection,
     url: str,
     payload: dict[str, Any],
     headers: dict[str, str],
@@ -932,9 +985,9 @@ def post_with_cancel(
 ) -> Any:
     """Run a blocking ``POST`` that can be cancelled by ``stop_event``.
 
-    Dispatches the HTTP call to a daemon worker thread and streams via
-    the module-level :data:`_HTTP_CLIENT` (using HTTP/2 multiplexing) to
-    eliminate HTTP/1.1 chunk-size reassembly buffering and token coalescing.
+    Dispatches the HTTP call to a daemon worker thread and streams over
+    ``connection``, an HTTP/1.1 connection of the calling client. Stop cuts its
+    socket, so the provider stops generating as well.
     """
     results: queue.Queue[Any | BaseException] = queue.Queue(maxsize=1)
     response_holder: dict[str, Any] = {}
@@ -944,14 +997,14 @@ def post_with_cancel(
             req_headers = dict(headers)
             req_headers.setdefault("Accept", "text/event-stream")
             connect_timeout = min(15.0, float(timeout_seconds))
-            req = _HTTP_CLIENT.build_request(
+            response = connection.send(
+                stop_event,
                 "POST",
                 url,
                 headers=req_headers,
                 json=payload,
                 timeout=httpx.Timeout(timeout_seconds, connect=connect_timeout),
             )
-            response = _HTTP_CLIENT.send(req, stream=True)
         except BaseException as error:  # Propagate worker failures unchanged.
             results.put(error)
             return
@@ -972,6 +1025,7 @@ def post_with_cancel(
             raise result
         return result
     except RequestCancelled:
+        connection.abort()
         worker.join(timeout=0.5)
         _force_close_response(response_holder.get("response"))
         try:
@@ -1017,7 +1071,7 @@ def iter_lines_with_cancel(
     """
     effective_stop = stop_event or threading.Event()
 
-    line_queue: queue.Queue[Any] = queue.Queue(maxsize=100)
+    line_queue: queue.SimpleQueue[Any] = queue.SimpleQueue()
     _EOF = object()
     closed_event = threading.Event()
     reader_done = threading.Event()
@@ -1027,25 +1081,12 @@ def iter_lines_with_cancel(
             for raw_line in response.iter_lines():
                 if effective_stop.is_set() or closed_event.is_set():
                     break
-                while not (effective_stop.is_set() or closed_event.is_set()):
-                    try:
-                        line_queue.put(raw_line, timeout=poll_interval)
-                        break
-                    except queue.Full:
-                        continue
-                if effective_stop.is_set() or closed_event.is_set():
-                    break
+                line_queue.put(raw_line)
         except BaseException as err:
-            try:
-                line_queue.put(err, timeout=0.5)
-            except queue.Full:
-                pass
+            line_queue.put(err)
         finally:
             reader_done.set()
-            try:
-                line_queue.put(_EOF, timeout=0.5)
-            except queue.Full:
-                pass
+            line_queue.put(_EOF)
 
     worker = threading.Thread(target=reader, daemon=True)
     worker.start()
@@ -1096,6 +1137,20 @@ def is_continuation_messages(messages: list[dict[str, Any]] | None) -> bool:
     )
 
 
+_CIPHERTEXT_TOKEN = re.compile(r"[A-Za-z0-9+/=]{40,}")
+
+
+def _strip_trailing_ciphertext(text: str) -> str:
+    """Drop the run of base64 words at the end. A backward walk, because a regular
+    expression for this backtracks exponentially when normal text follows."""
+    cut = None
+    for match in reversed(list(re.finditer(r"\S+", text))):
+        if match.start() == 0 or not _CIPHERTEXT_TOKEN.fullmatch(text, match.start(), match.end()):
+            break
+        cut = match.start()
+    return text if cut is None else text[:cut].rstrip()
+
+
 def strip_encrypted_reasoning(text: str | None) -> str:
     """Strip leaked base64 encrypted reasoning / signature blobs from human-readable text."""
     if not text:
@@ -1104,7 +1159,7 @@ def strip_encrypted_reasoning(text: str | None) -> str:
     if len(s) >= 50 and bool(re.fullmatch(r"[A-Za-z0-9+/=]+", s)):
         return ""
     # Strip any trailing base64 signature/encrypted ciphertext block (>= 40 chars, possibly newline/space separated)
-    return re.sub(r"(?:\r?\n|\s)+(?:[A-Za-z0-9+/=]{40,}(?:\r?\n|\s)*)+$", "", text)
+    return _strip_trailing_ciphertext(text)
 
 
 def extract_think_tags(
@@ -1227,6 +1282,51 @@ def normalize_usage(usage: dict[str, Any] | None) -> dict[str, Any] | None:
     return normalized
 
 
+def _tool_call_slot(
+    tool_calls: dict[int, dict[str, Any]],
+    current: dict[Any, int],
+    generated_ids: set[str],
+    delta: dict[str, Any],
+) -> int:
+    """Return the position of the call that ``delta`` belongs to, creating it when needed.
+
+    Some providers omit ``index`` or send 0 for every parallel call. A new call
+    therefore also starts when a delta names a different ID, or, without an
+    index, when a name arrives after the current call already has arguments.
+    """
+    raw = delta.get("index")
+    call_id = delta.get("id") or ""
+    name = (delta.get("function") or {}).get("name") or ""
+    position = current.get(raw)
+    if raw is None and call_id:
+        position = next((i for i, call in tool_calls.items() if call["id"] == call_id), position)
+    if position is not None:
+        call = tool_calls[position]
+        other_id = call_id and name and call["id"] not in generated_ids and call["id"] != call_id
+        next_name = (
+            raw is None
+            and not call_id
+            and name
+            and call["function"]["name"]
+            and call["function"]["arguments"]
+        )
+        if other_id or next_name:
+            position = None
+    if position is None:
+        position = len(tool_calls)
+        generated = f"call_{uuid.uuid4().hex[:12]}"
+        generated_ids.add(generated)
+        tool_calls[position] = {
+            "id": generated,
+            "type": "function",
+            "function": {"name": "", "arguments": ""},
+        }
+    current[raw] = position
+    if call_id:
+        tool_calls[position]["id"] = call_id
+    return position
+
+
 def parse_chat_stream(
     response: Any,
     *,
@@ -1236,84 +1336,41 @@ def parse_chat_stream(
     idle_timeout: float = 300.0,
 ) -> dict[str, Any]:
     """Consume an SSE Chat Completions stream and rebuild a non-streaming response."""
-    content = ""
-    role = "assistant"
-    tool_calls: dict[int, dict[str, Any]] = {}
-    saw_done = False
-    finish_reason: str | None = None
-    finish_time: float | None = None
-    last_activity_time = time.monotonic()
-    last_usage: dict[str, Any] | None = None
-    reasoning_text = ""
+    # Imported here because agent.llm_stream builds on this module.
+    from agent.llm_stream import StreamAccumulator, TagDemultiplexer, iter_sse_events
+
+    answer = StreamAccumulator(
+        response,
+        provider_label=provider_label,
+        stop_event=stop_event,
+        stream_callback=stream_callback,
+    )
+    tags = TagDemultiplexer(answer)
+    current_slots: dict[Any, int] = {}
+    generated_ids: set[str] = set()
     reasoning_details: list[dict[str, Any]] = []
     reasoning_details_map: dict[Any, dict[str, Any]] = {}
     active_detail_key: Any = None
     last_thought_signature: str | None = None
-    in_think_tag = False
-    in_tool_tag = False
-    tag_buffer = ""
-    tool_tag_buffer = ""
 
     try:
-        for raw_line in iter_lines_with_cancel(response, stop_event=stop_event):
-            if stop_event and stop_event.is_set():
-                _force_close_response(response)
-                raise RequestCancelled(f"{provider_label} request cancelled.")
-            now = time.monotonic()
-            if raw_line is None:
-                if finish_reason is not None and finish_time is not None:
-                    if last_usage is not None or (now - finish_time) >= 1.0:
-                        saw_done = True
-                        break
-                elif idle_timeout > 0 and (now - last_activity_time) >= idle_timeout:
-                    _force_close_response(response)
-                    raise StreamResponseError(
-                        f"{provider_label} stream timed out after {idle_timeout:.0f}s of inactivity.",
-                        retryable=not (content or tool_calls),
-                    )
-                continue
-            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
-            if not line:
-                continue
-            line = line.strip()
-            if not line:
-                continue
-            # Reset inactivity timer on any non-empty SSE line or keep-alive frame.
-            last_activity_time = now
-            if not line.startswith("data:"):
-                if finish_reason is not None and finish_time is not None and (
-                    last_usage is not None or (now - finish_time) >= 1.0
-                ):
-                    saw_done = True
-                    break
-                continue
-            payload = line[5:].strip()
-            if payload == "[DONE]":
-                saw_done = True
-                break
-            try:
-                chunk = json.loads(payload)
-            except json.JSONDecodeError as error:
-                raise RuntimeError(
-                    f"{provider_label} returned malformed streaming JSON."
-                ) from error
+        for _, chunk in iter_sse_events(response, answer, idle_timeout=idle_timeout):
             stream_error = chunk.get("error")
             if stream_error:
                 raise StreamResponseError(
                     f"{provider_label} stream failed: {_stream_error_detail(stream_error)}",
-                    retryable=not (content or tool_calls),
+                    retryable=not answer.has_output,
                 )
             if isinstance(chunk.get("usage"), dict):
-                last_usage = normalize_usage(chunk["usage"])
+                answer.usage = normalize_usage(chunk["usage"])
             choices = chunk.get("choices") or []
             if not choices:
                 continue
             choice = choices[0]
             if choice.get("finish_reason"):
-                if finish_reason is None:
-                    finish_time = time.monotonic()
-                finish_reason = choice.get("finish_reason")
-            if finish_reason == "error":
+                answer.announce_end()
+                answer.finish_reason = choice.get("finish_reason")
+            if answer.finish_reason == "error":
                 delta = choice.get("delta") or {}
                 stream_error = choice.get("error") or delta.get("error")
                 detail = (
@@ -1323,131 +1380,20 @@ def parse_chat_stream(
                 )
                 raise StreamResponseError(
                     f"{provider_label} stream failed: {detail}",
-                    retryable=not (content or tool_calls),
+                    retryable=not answer.has_output,
                 )
             delta = choice.get("delta") or {}
-            role = delta.get("role") or role
+            answer.role = delta.get("role") or answer.role
             text = delta.get("content")
             google_extra = (delta.get("extra_content") or {}).get("google") or {}
             is_google_thought = bool(
                 google_extra.get("thought") is True or delta.get("thought") is True
             )
             if is_google_thought and isinstance(text, str) and text:
-                reasoning_text += text
-                if stream_callback:
-                    stream_callback({"type": "reasoning", "delta": text})
+                answer.add_reasoning(text)
                 text = None
             if isinstance(text, str) and text:
-                if tag_buffer:
-                    text = tag_buffer + text
-                    tag_buffer = ""
-                while text:
-                    if not in_think_tag and not in_tool_tag:
-                        think_pos = text.find("<think>")
-                        tool_tags = (
-                            "<function=",
-                            "<tool_call>",
-                            "<tool_call ",
-                            "[TOOL_CALLS]",
-                            "<function_call>",
-                            "<function_call ",
-                        )
-                        found_tool_pos = -1
-                        for tt in tool_tags:
-                            p = text.find(tt)
-                            if p != -1 and (found_tool_pos == -1 or p < found_tool_pos):
-                                found_tool_pos = p
-
-                        if think_pos != -1 and (found_tool_pos == -1 or think_pos < found_tool_pos):
-                            before, _, text = text.partition("<think>")
-                            if before:
-                                content += before
-                                if stream_callback:
-                                    stream_callback({"type": "content", "delta": before})
-                            in_think_tag = True
-                            continue
-                        elif found_tool_pos != -1:
-                            before = text[:found_tool_pos]
-                            text = text[found_tool_pos:]
-                            if before:
-                                content += before
-                                if stream_callback:
-                                    stream_callback({"type": "content", "delta": before})
-                            in_tool_tag = True
-                            continue
-
-                        matched_prefix = False
-                        for candidate in (
-                            "<think>",
-                            "<function=",
-                            "<tool_call>",
-                            "<tool_call ",
-                            "[TOOL_CALLS]",
-                            "<function_call>",
-                            "<function_call ",
-                        ):
-                            for k in range(min(len(text), len(candidate) - 1), 0, -1):
-                                if text.endswith(candidate[:k]):
-                                    tag_buffer = text[-k:]
-                                    emit_text = text[:-k]
-                                    if emit_text:
-                                        content += emit_text
-                                        if stream_callback:
-                                            stream_callback({"type": "content", "delta": emit_text})
-                                    matched_prefix = True
-                                    break
-                            if matched_prefix:
-                                break
-                        if not matched_prefix:
-                            content += text
-                            if stream_callback:
-                                stream_callback({"type": "content", "delta": text})
-                        break
-                    elif in_think_tag:
-                        if "</think>" in text:
-                            think_text, _, text = text.partition("</think>")
-                            if think_text:
-                                reasoning_text += think_text
-                                if stream_callback:
-                                    stream_callback({"type": "reasoning", "delta": think_text})
-                            in_think_tag = False
-                            continue
-                        matched_prefix = False
-                        for k in range(min(len(text), 7), 0, -1):
-                            if text.endswith("</think>"[:k]):
-                                tag_buffer = text[-k:]
-                                emit_text = text[:-k]
-                                if emit_text:
-                                    reasoning_text += emit_text
-                                    if stream_callback:
-                                        stream_callback({"type": "reasoning", "delta": emit_text})
-                                matched_prefix = True
-                                break
-                        if not matched_prefix:
-                            reasoning_text += text
-                            if stream_callback:
-                                stream_callback({"type": "reasoning", "delta": text})
-                        break
-                    else:  # in_tool_tag
-                        closing_tags = (
-                            "</function>",
-                            "</tool_call>",
-                            "[/TOOL_CALLS]",
-                            "</function_call>",
-                        )
-                        closed = False
-                        for ct in closing_tags:
-                            if ct in text:
-                                tag_part, _, rem = text.partition(ct)
-                                tool_tag_buffer += tag_part + ct
-                                in_tool_tag = False
-                                text = rem
-                                closed = True
-                                break
-                        if closed:
-                            continue
-                        tool_tag_buffer += text
-                        break
+                tags.feed(text)
             reasoning = (
                 delta.get("reasoning")
                 or delta.get("reasoning_content")
@@ -1497,22 +1443,13 @@ def parse_chat_stream(
             if reasoning_delta_text:
                 clean_delta = strip_encrypted_reasoning(reasoning_delta_text)
                 if clean_delta:
-                    reasoning_text += clean_delta
-                    if stream_callback:
-                        stream_callback({"type": "reasoning", "delta": clean_delta})
+                    answer.add_reasoning(clean_delta)
             delta_sig = get_thought_signature(delta)
             if delta_sig:
                 last_thought_signature = delta_sig
             for call_delta in delta.get("tool_calls") or []:
-                index = int(call_delta.get("index", 0))
-                call = tool_calls.setdefault(
-                    index,
-                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                )
-                if call_delta.get("id"):
-                    call["id"] = call_delta["id"]
-                elif not call["id"]:
-                    call["id"] = f"call_{uuid.uuid4().hex[:8]}"
+                index = _tool_call_slot(answer.tool_calls, current_slots, generated_ids, call_delta)
+                call = answer.tool_calls[index]
                 function = call_delta.get("function") or {}
                 name_delta = function.get("name") or ""
                 arguments_delta = function.get("arguments") or ""
@@ -1521,136 +1458,27 @@ def parse_chat_stream(
                 sig = get_thought_signature(call_delta) or delta_sig
                 if sig and "thought_signature" not in call:
                     attach_thought_signature(call, sig)
-                if stream_callback:
-                    stream_callback(
-                        {
-                            "type": "tool_call",
-                            "index": index,
-                            "id": call["id"],
-                            "name": call["function"]["name"],
-                            "name_delta": name_delta,
-                            "arguments_delta": arguments_delta,
-                        }
-                    )
+                answer.emit_tool_call(call, index, name_delta, arguments_delta)
     except Exception:
-        if stop_event and stop_event.is_set():
-            _force_close_response(response)
-            raise RequestCancelled(f"{provider_label} request cancelled.")
-        if (
-            finish_reason is not None
-            and finish_reason != "error"
-            and (content or tool_calls or reasoning_text or reasoning_details or tag_buffer or tool_tag_buffer)
-        ):
-            _force_close_response(response)
-            saw_done = True
-        else:
+        answer.raise_if_stopped()
+        received = (
+            answer.content or answer.tool_calls or answer.reasoning_text
+            or reasoning_details or tags.held or tags.tool_text
+        )
+        # After the end was announced only the rest of the stream can have failed.
+        if answer.finish_reason is None or answer.finish_reason == "error" or not received:
             raise
-
-    if tag_buffer:
-        if in_think_tag:
-            reasoning_text += tag_buffer
-            if stream_callback:
-                stream_callback({"type": "reasoning", "delta": tag_buffer})
-        elif in_tool_tag:
-            tool_tag_buffer += tag_buffer
-        else:
-            if len(tag_buffer) >= 2 and any(
-                tag_buffer.startswith(tt[: len(tag_buffer)])
-                for tt in ("<function=", "<tool_call>", "[TOOL_CALLS]")
-            ):
-                tool_tag_buffer += tag_buffer
-            else:
-                content += tag_buffer
-                if stream_callback:
-                    stream_callback({"type": "content", "delta": tag_buffer})
-        tag_buffer = ""
-
-    if stop_event and stop_event.is_set():
         _force_close_response(response)
-        raise RequestCancelled(f"{provider_label} request cancelled.")
+        answer.saw_done = True
 
-    if not saw_done and finish_reason is not None:
-        saw_done = True
-
-    if not saw_done:
-        # The connection closed before the provider emitted ``[DONE]``.
-        # Treat the error as retryable when no partial content was streamed
-        # so a transient network drop does not fail the agent run mid-tool
-        # loop. The user did not stop, ``stop_event`` is still clear, so
-        # ``RequestCancelled`` (raised on the stop path above) cannot have
-        # fired. When partial state was already streamed (text, reasoning,
-        # or partial tool_calls) retrying would duplicate tool execution,
-        # so we surface the truncation as a non-retryable error instead.
-        had_partial = bool(content or tool_calls or reasoning_text or reasoning_details or tool_tag_buffer)
-        message = (
-            f"{provider_label} stream ended before the completion marker"
-            + ("; partial response preserved." if had_partial else ".")
-        )
-        raise StreamResponseError(message, retryable=not had_partial)
-    # Fallback: extract <think>...</think> from content when reasoning was not in separate delta
-    content, extracted_reasoning = extract_think_tags(content, reasoning_text)
-    if extracted_reasoning:
-        reasoning_text = extracted_reasoning
-
-    # Process any tool call tags leaked into content or buffered in tool_tag_buffer
-    cleaned_content, text_calls_from_content = extract_text_tool_calls(content)
-    cleaned_buffer, text_calls_from_buffer = extract_text_tool_calls(tool_tag_buffer)
-    all_extracted_calls = text_calls_from_buffer + text_calls_from_content
-    if cleaned_buffer and not text_calls_from_buffer:
-        cleaned_content = (cleaned_content + " " + cleaned_buffer).strip() if cleaned_content else cleaned_buffer
-    content = cleaned_content
-
-    # If the provider did not supply tool_calls via API, recover them from text
-    if not tool_calls and all_extracted_calls:
-        for idx, call in enumerate(all_extracted_calls):
-            tool_calls[idx] = call
-
-    check_moderation_rejection(
-        provider_label=provider_label,
-        finish_reason=finish_reason,
-        content=content,
-        tool_calls=tool_calls,
-    )
-
-    finish_norm = str(finish_reason or "").strip().lower()
-    if finish_norm in ("length", "max_tokens"):
-        raise CompletionTruncatedError(
-            f"{provider_label} completion was truncated (finish_reason={finish_reason!r}); "
-            "token limit was reached before completion. Consider increasing 'llm.max_completion_tokens' "
-            "in config.yaml or reducing 'reasoning_effort'.",
-            partial_content=content,
-            reasoning_text=reasoning_text,
-            partial_tool_calls=list(tool_calls.values()) if tool_calls else [],
-            provider_label=provider_label,
-            usage=last_usage,
-        )
-
-    # Some reasoning-first models (Anthropic extended thinking, OpenAI o-series,
-    # Gemini thinking) emit reasoning deltas with no text content and finish
-    # cleanly. Leave content empty so the runner can nudge continuation rather
-    # than treating placeholder text as a completed final answer.
-    if not content and not tool_calls:
-        if reasoning_text.strip() and (finish_reason is None or finish_norm in ("stop", "completed", "end_turn")):
-            content = ""
-        else:
-            reason = finish_reason or "unknown"
-            raise RuntimeError(
-                f"{provider_label} returned an empty completion "
-                f"(finish_reason={reason!r})."
-            )
-    message: dict[str, Any] = {"role": role, "content": content or None}
-    if tool_calls:
-        for idx, call in tool_calls.items():
-            if not call.get("id"):
-                call["id"] = f"call_{uuid.uuid4().hex[:8]}"
-            attach_thought_signature(call, get_thought_signature(call) or last_thought_signature)
-        message["tool_calls"] = [tool_calls[index] for index in sorted(tool_calls)]
+    tags.flush()
+    answer.raise_if_stopped()
+    if not answer.saw_done and answer.finish_reason is None:
+        answer.raise_lost(reasoning_details, tags.tool_text)
+    message = answer.finish(signature=last_thought_signature, tool_text=tags.tool_text)
     if reasoning_details:
         message["reasoning_details"] = reasoning_details
-    clean_reasoning = strip_encrypted_reasoning(reasoning_text)
-    if clean_reasoning:
-        message["reasoning"] = clean_reasoning
-    return {"choices": [{"message": message}], "usage": last_usage}
+    return {"choices": [{"message": message}], "usage": answer.usage}
 
 
 def sleep_with_cancel(delay: float, stop_event: threading.Event | None) -> None:
@@ -1665,30 +1493,26 @@ def sleep_with_cancel(delay: float, stop_event: threading.Event | None) -> None:
 
 def provider_label(provider: str) -> str:
     """Human-readable provider name for user-facing error messages."""
-    return PROVIDER_LABELS.get(provider, provider)
+    found = find_provider(provider)
+    return (found.error_label or found.label) if found else provider
 
 
 def api_key_env(provider: str) -> str:
     """Return the env var name that supplies the API key for ``provider``."""
-    key = provider.strip().lower()
-    if key in ("openai",):
-        return "OPENAI_API_KEY"
-    if key in ("openrouter",):
-        return "OPENROUTER_API_KEY"
-    if key in ("ollama",):
-        return "OLLAMA_API_KEY"
-    if key in ("mimo", "xiaomi", "xiaomi_mimo", "xiaomi-mimo", "xiaomi mimo"):
-        return "MIMO_API_KEY"
-    if key in ("vertex", "gcloud"):
-        return ""
-    if key in ("gemini", "google", "google ai studio", "aistudio", "google_ai_studio", "google-ai-studio", "ai_studio"):
-        if os.getenv("GEMINI_API_KEY", "").strip():
-            return "GEMINI_API_KEY"
-        if os.getenv("GOOGLE_API_KEY", "").strip():
-            return "GOOGLE_API_KEY"
-        return "GEMINI_API_KEY"
-    raise ValueError(f"Unknown LLM provider: {provider!r}")
+    found = find_provider(provider)
+    if found is None:
+        raise ValueError(f"Unknown LLM provider: {provider!r}")
+    if (
+        found.slug == "gemini"
+        and not os.getenv("GEMINI_API_KEY", "").strip()
+        and os.getenv("GOOGLE_API_KEY", "").strip()
+    ):
+        return "GOOGLE_API_KEY"
+    return found.key_env
 
+
+# A longer wait that a provider asks for would only hold a run slot.
+MAX_PROVIDER_WAIT_SECONDS = 120.0
 
 _RETRY_REASONING_BUDGET = 1024
 _HEAVY_REASONING_LEVELS = {"medium", "high", "xhigh", "max"}
@@ -1740,7 +1564,6 @@ class BaseLLMClient:
         self.settings = settings
         self.stop_event: threading.Event | None = None
         self.session_id: str | None = None
-        self.agent_role: str | None = None
         self.last_usage: dict[str, Any] | None = None
         self.last_image_fallback_used: bool = False
         self.stream_callback: Any | None = None
@@ -1753,6 +1576,7 @@ class BaseLLMClient:
         self.error_callback: Callable[[str, BaseException, int], None] | None = None
         self._active_response: Any | None = None
         self._response_lock = threading.Lock()
+        self._connection = StreamConnection()
 
     def _report_retry(self, phase: str, error: BaseException, attempt: int) -> None:
         if self.error_callback is None:
@@ -1762,16 +1586,90 @@ class BaseLLMClient:
         except Exception:
             _LOG.debug("error_callback failed", exc_info=True)
 
+    def answer_with_fallback(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        error: Exception,
+    ) -> dict[str, Any]:
+        """Answer a request this client gave up on. Only a fallback client can."""
+        raise error
+
+    def _notify(self, event: dict[str, Any]) -> None:
+        if self.stream_callback:
+            try:
+                self.stream_callback(event)
+            except Exception:
+                _LOG.debug("stream_callback failed", exc_info=True)
+
+    def _http_error(self, response: Any, *, retry_after: float | None = None) -> LLMHTTPError:
+        body = _response_text(response)[:500] or str(getattr(response, "reason_phrase", "") or "")
+        return LLMHTTPError(
+            self._provider_label, response.status_code, body, retry_after=retry_after
+        )
+
+    def _wait_before_retry(
+        self,
+        phase: str,
+        error: BaseException,
+        *,
+        number: int,
+        limit: int,
+        delay: float,
+        model: Any,
+        attempt: int,
+        status: str = "",
+        reset: bool = False,
+    ) -> None:
+        """Report one failed attempt, clear partial output on request, then wait. Stop interrupts the wait."""
+        self._report_retry(phase, error, number)
+        _LOG.warning(
+            "Retrying %s (%s, attempt %d/%d, model=%s) in %.1fs after %s: %s",
+            self._provider_label,
+            phase,
+            number,
+            limit,
+            model,
+            delay,
+            type(error).__name__,
+            error,
+        )
+        if self.activity_logger is not None:
+            details: dict[str, Any] = {
+                "attempt": attempt,
+                "model": model,
+                "error": f"{type(error).__name__}: {error}",
+            }
+            if isinstance(error, LLMHTTPError):
+                details["status"] = error.status_code
+            self.activity_logger.log(
+                "llm_stream_retry" if phase in {"stream_retry", "transport_retry"} else "llm_retry",
+                details,
+                run_id=self.run_id,
+            )
+        if reset:
+            self._notify({"type": "reset", "reason": str(error)})
+        if status:
+            self._notify({"type": "status", "message": status})
+        sleep_with_cancel(delay, self.stop_event)
+        if status:
+            self._notify({"type": "status", "message": "Thinking..."})
+
     def sanitize_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return sanitize_messages(messages, preserve_reasoning=self.preserve_reasoning)
 
     def abort(self) -> None:
         if self.stop_event is not None:
             self.stop_event.set()
+        self._connection.abort()
         with self._response_lock:
             resp = self._active_response
         if resp is not None:
             _force_close_response(resp)
+
+    def close(self) -> None:
+        """Release the connection once the client is no longer used."""
+        self._connection.close()
 
     def _api_key(self) -> str:
         raise NotImplementedError
@@ -1793,9 +1691,6 @@ class BaseLLMClient:
         raise NotImplementedError
 
     def _stream_response(self, response: Any) -> dict[str, Any]:
-        raise NotImplementedError
-
-    def _parse_non_stream_response(self, response: Any) -> dict[str, Any]:
         raise NotImplementedError
 
     def _try_image_fallback(self, payload: dict[str, Any], response: Any) -> bool:
@@ -1889,261 +1784,147 @@ class BaseLLMClient:
                 raise
             except Exception as error:
                 general_attempt += 1
-                is_last_attempt = general_attempt >= max_general_attempts
-                if is_last_attempt:
+                if general_attempt >= max_general_attempts:
                     raise
                 attempt += 1
-                self._report_retry("request_retry", error, general_attempt)
-                _LOG.warning(
-                    "Retrying %s request (attempt %d/%d, model=%s) after error (%s): %s",
-                    self._provider_label,
-                    general_attempt,
-                    max_general_attempts,
-                    payload.get("model"),
-                    type(error).__name__,
-                    error,
-                )
                 if isinstance(error, httpx.TimeoutException):
                     _clamp_payload_reasoning_on_retry(payload)
-                if self.stream_callback:
-                    try:
-                        self.stream_callback(
-                            {
-                                "type": "status",
-                                "message": (
-                                    f"Request failed ({type(error).__name__}); retrying "
-                                    f"(attempt {general_attempt}/{max_general_attempts})..."
-                                ),
-                            }
-                        )
-                    except Exception:
-                        pass
-                if log_payload:
-                    self.activity_logger.log(
-                        "llm_retry",
-                        {
-                            "attempt": attempt,
-                            "model": payload.get("model"),
-                            "error": f"{type(error).__name__}: {error}",
-                        },
-                        run_id=self.run_id,
-                    )
-                delay = float(2 ** (general_attempt - 1))
-                sleep_with_cancel(delay, self.stop_event)
-                if self.stream_callback:
-                    try:
-                        self.stream_callback({"type": "status", "message": "Thinking..."})
-                    except Exception:
-                        pass
+                self._wait_before_retry(
+                    "request_retry",
+                    error,
+                    number=general_attempt,
+                    limit=max_general_attempts,
+                    delay=float(2 ** (general_attempt - 1)),
+                    model=payload.get("model"),
+                    attempt=attempt,
+                    status=(
+                        f"Request failed ({type(error).__name__}); retrying "
+                        f"(attempt {general_attempt}/{max_general_attempts})..."
+                    ),
+                )
                 continue
-            else:
-                image_rejection = _is_image_rejection(response)
-                if image_rejection and not image_fallback_used:
-                    if self.require_images:
-                        response.close()
-                        raise RuntimeError(
-                            "Review model rejected image inputs; cannot "
-                            "complete review without visual evidence."
-                        )
-                    if self._try_image_fallback(payload, response):
-                        image_fallback_used = True
-                        self.last_image_fallback_used = True
-                        if log_payload:
-                            self.activity_logger.log(
-                                "llm_visual_fallback",
-                                {"attempt": attempt, "model": payload.get("model")},
-                                run_id=self.run_id,
-                            )
-                        continue
-                    body_preview = _response_text(response)[:500]
-                    if body_preview:
-                        raise RuntimeError(f"{self._provider_label} {response.status_code}: {body_preview}")
-                if response.status_code not in {408, 429} and response.status_code < 500:
-                    if 400 <= response.status_code < 500:
-                        body_preview = _response_text(response)[:500]
-                        if body_preview:
-                            raise RuntimeError(
-                                f"{self._provider_label} {response.status_code}: {body_preview}"
-                            )
-                        if response.status_code == 401:
-                            raise RuntimeError(
-                                f"{self._provider_label} 401 Unauthorized: Authentication failed or credentials expired. Please check your credentials."
-                            )
-                    response.raise_for_status()
-                    duration_ms = round((time.perf_counter() - call_start) * 1000, 2)
+
+            image_rejection = _is_image_rejection(response)
+            if image_rejection and not image_fallback_used:
+                if self.require_images:
+                    response.close()
+                    raise RuntimeError(
+                        "Review model rejected image inputs; cannot "
+                        "complete review without visual evidence."
+                    )
+                if self._try_image_fallback(payload, response):
+                    image_fallback_used = True
+                    self.last_image_fallback_used = True
                     if log_payload:
                         self.activity_logger.log(
-                            "llm_request",
-                            {
-                                "attempt": attempt,
-                                "url": self._endpoint(),
-                                "model": payload.get("model"),
-                                "headers": dict(headers),
-                                "payload": attempt_payload,
-                                "status": response.status_code,
-                                "duration_ms": duration_ms,
-                            },
+                            "llm_visual_fallback",
+                            {"attempt": attempt, "model": payload.get("model")},
                             run_id=self.run_id,
                         )
-                    if hasattr(response, "iter_lines"):
-                        try:
-                            stream_res = self._stream_response(response)
-                            if log_payload:
-                                self._log_llm_response(
-                                    attempt, payload.get("model"), call_start, stream_res
-                                )
-                            return stream_res
-                        except StreamResponseError as error:
-                            _force_close_response(response)
-                            general_attempt += 1
-                            is_last_attempt = general_attempt >= max_general_attempts
-                            if not error.retryable or is_last_attempt:
-                                raise
-                            if isinstance(error, UpstreamModerationError):
-                                _clamp_payload_reasoning_on_retry(payload)
-                            self._report_retry("stream_retry", error, general_attempt)
-                            _LOG.warning(
-                                "Retrying %s stream (attempt %d/%d, model=%s) after StreamResponseError: %s",
-                                self._provider_label,
-                                general_attempt,
-                                max_general_attempts,
-                                payload.get("model"),
-                                error,
-                            )
-                            if self.stream_callback:
-                                try:
-                                    self.stream_callback({"type": "reset", "reason": str(error)})
-                                except Exception:
-                                    pass
-                            if log_payload:
-                                self.activity_logger.log(
-                                    "llm_stream_retry",
-                                    {
-                                        "attempt": attempt,
-                                        "model": payload.get("model"),
-                                        "error": str(error),
-                                    },
-                                    run_id=self.run_id,
-                                    )
-                        except (httpx.TransportError, httpx.HTTPError, ssl.SSLError, OSError) as error:
-                            _force_close_response(response)
-                            general_attempt += 1
-                            is_last_attempt = general_attempt >= max_general_attempts
-                            if is_last_attempt:
-                                raise
-                            if isinstance(error, httpx.TimeoutException):
-                                _clamp_payload_reasoning_on_retry(payload)
-                            self._report_retry("transport_retry", error, general_attempt)
-                            _LOG.warning(
-                                "Retrying %s stream (attempt %d/%d, model=%s) after transport error (%s): %s",
-                                self._provider_label,
-                                general_attempt,
-                                max_general_attempts,
-                                payload.get("model"),
-                                type(error).__name__,
-                                error,
-                            )
-                            if self.stream_callback:
-                                try:
-                                    self.stream_callback({"type": "reset", "reason": str(error)})
-                                except Exception:
-                                    pass
-                            if log_payload:
-                                self.activity_logger.log(
-                                    "llm_stream_retry",
-                                    {
-                                        "attempt": attempt,
-                                        "model": payload.get("model"),
-                                        "error": f"Stream transport failure: {error}",
-                                    },
-                                    run_id=self.run_id,
-                                )
-                    else:
-                        try:
-                            parsed_body = self._parse_non_stream_response(response)
-                        except UpstreamModerationError as error:
-                            _force_close_response(response)
-                            general_attempt += 1
-                            is_last_attempt = general_attempt >= max_general_attempts
-                            if is_last_attempt:
-                                raise
-                            _clamp_payload_reasoning_on_retry(payload)
-                            self._report_retry("moderation_retry", error, general_attempt)
-                            continue
-                        if log_payload:
-                            self._log_llm_response(
-                                attempt, payload.get("model"), call_start, parsed_body
-                            )
-                        return parsed_body
+                    continue
 
+            status_code = response.status_code
+            if status_code not in {408, 429} and status_code < 500:
+                if status_code >= 300:
+                    raise self._http_error(response)
+                duration_ms = round((time.perf_counter() - call_start) * 1000, 2)
                 if log_payload:
                     self.activity_logger.log(
-                        "llm_retry",
+                        "llm_request",
                         {
                             "attempt": attempt,
-                            "status": response.status_code,
+                            "url": self._endpoint(),
                             "model": payload.get("model"),
+                            "headers": dict(headers),
+                            "payload": attempt_payload,
+                            "status": status_code,
+                            "duration_ms": duration_ms,
                         },
                         run_id=self.run_id,
                     )
-
-                is_rate_limit = response.status_code == 429
-                if is_rate_limit:
-                    rate_limit_attempt += 1
-                    is_last_attempt = rate_limit_attempt >= max_rate_limit_attempts
-                    current_retry_num = rate_limit_attempt
-                    total_retry_limit = max_rate_limit_attempts
-                else:
-                    general_attempt += 1
-                    is_last_attempt = general_attempt >= max_general_attempts
-                    current_retry_num = general_attempt
-                    total_retry_limit = max_general_attempts
-
-                delay = retry_delay(response, current_retry_num - 1, status_code=response.status_code)
-
                 try:
-                    if is_last_attempt:
-                        response.raise_for_status()
-                finally:
-                    close = getattr(response, "close", None)
-                    if callable(close):
-                        close()
-
-                attempt += 1
-                if is_rate_limit:
-                    _LOG.warning(
-                        "Rate limit (429) from %s (attempt %d/%d, model=%s). Retrying in %.1fs...",
-                        self._provider_label,
-                        current_retry_num,
-                        total_retry_limit,
-                        payload.get("model"),
-                        delay,
-                    )
-                    if self.stream_callback:
-                        try:
-                            self.stream_callback({
-                                "type": "status",
-                                "message": f"Rate limit reached (429). Retrying in {int(delay)}s (attempt {current_retry_num}/{total_retry_limit})...",
-                            })
-                        except Exception:
-                            pass
-
-                    # Adaptively clamp max_tokens on repeated rate limits to reduce TPM quota reservation
-                    if rate_limit_attempt >= 2:
+                    result = self._stream_response(response)
+                except StreamResponseError as error:
+                    _force_close_response(response)
+                    general_attempt += 1
+                    if not error.retryable or general_attempt >= max_general_attempts:
+                        raise
+                    if isinstance(error, UpstreamModerationError):
                         _clamp_payload_reasoning_on_retry(payload)
-                        for tok_key in ("max_tokens", "max_completion_tokens"):
-                            if tok_key in payload and isinstance(payload[tok_key], int) and payload[tok_key] > 16384:
-                                payload[tok_key] = 16384
-                        if "generation_config" in payload and isinstance(payload["generation_config"], dict):
-                            if payload["generation_config"].get("max_output_tokens", 0) > 16384:
-                                payload["generation_config"]["max_output_tokens"] = 16384
+                    attempt += 1
+                    self._wait_before_retry(
+                        "stream_retry",
+                        error,
+                        number=general_attempt,
+                        limit=max_general_attempts,
+                        delay=float(2 ** (general_attempt - 1)),
+                        model=payload.get("model"),
+                        attempt=attempt,
+                        reset=True,
+                    )
+                    continue
+                except (httpx.TransportError, httpx.HTTPError, ssl.SSLError, OSError) as error:
+                    _force_close_response(response)
+                    general_attempt += 1
+                    if general_attempt >= max_general_attempts:
+                        raise
+                    if isinstance(error, httpx.TimeoutException):
+                        _clamp_payload_reasoning_on_retry(payload)
+                    attempt += 1
+                    self._wait_before_retry(
+                        "transport_retry",
+                        error,
+                        number=general_attempt,
+                        limit=max_general_attempts,
+                        delay=float(2 ** (general_attempt - 1)),
+                        model=payload.get("model"),
+                        attempt=attempt,
+                        reset=True,
+                    )
+                    continue
+                if log_payload:
+                    self._log_llm_response(attempt, payload.get("model"), call_start, result)
+                return result
 
-                sleep_with_cancel(delay, self.stop_event)
-                if is_rate_limit and self.stream_callback:
-                    try:
-                        self.stream_callback({"type": "status", "message": "Thinking..."})
-                    except Exception:
-                        pass
+            # 408, 429 or a server error.
+            is_rate_limit = status_code == 429
+            if is_rate_limit:
+                rate_limit_attempt += 1
+                number, limit = rate_limit_attempt, max_rate_limit_attempts
+            else:
+                general_attempt += 1
+                number, limit = general_attempt, max_general_attempts
+            requested = requested_retry_delay(response)
+            delay = retry_delay(response, number - 1, status_code=status_code)
+            error = self._http_error(response, retry_after=requested)
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+            if number >= limit or delay > MAX_PROVIDER_WAIT_SECONDS:
+                raise error
+            attempt += 1
+            status = ""
+            if is_rate_limit:
+                status = f"Rate limit reached (429). Retrying in {int(delay)}s (attempt {number}/{limit})..."
+                # Adaptively clamp max_tokens on repeated rate limits to reduce TPM quota reservation
+                if rate_limit_attempt >= 2:
+                    _clamp_payload_reasoning_on_retry(payload)
+                    for tok_key in ("max_tokens", "max_completion_tokens"):
+                        if tok_key in payload and isinstance(payload[tok_key], int) and payload[tok_key] > 16384:
+                            payload[tok_key] = 16384
+                    if "generation_config" in payload and isinstance(payload["generation_config"], dict):
+                        if payload["generation_config"].get("max_output_tokens", 0) > 16384:
+                            payload["generation_config"]["max_output_tokens"] = 16384
+            self._wait_before_retry(
+                "rate_limit_retry" if is_rate_limit else "server_retry",
+                error,
+                number=number,
+                limit=limit,
+                delay=delay,
+                model=payload.get("model"),
+                attempt=attempt,
+                status=status,
+            )
         raise RuntimeError(f"{self._provider_label} retry loop ended unexpectedly.")
 
 
@@ -2151,9 +1932,8 @@ def create_llm_client(settings: Settings) -> BaseLLMClient:
     """Return the chat client selected by ``settings.llm_provider``.
 
     When ``settings.llm_fallback_provider`` is set, the primary client is
-    wrapped in :class:`FallbackChatClient` so a transient primary failure
-    triggers a single retry against the fallback before the agent surfaces
-    an error. User cancellations never fall back.
+    wrapped in :class:`FallbackChatClient`, which asks the fallback when the
+    primary fails.
 
     Importing the adapters lazily keeps this module importable even when one
     of the optional provider SDKs is not installed (none are required today,
@@ -2211,15 +1991,15 @@ def _build_provider_client(provider: str, settings: Settings) -> BaseLLMClient:
 
 
 class FallbackChatClient(BaseLLMClient):
-    """Try a primary ``BaseLLMClient`` and fall back once on failure.
+    """Ask a primary ``BaseLLMClient`` and, when it fails, a fallback.
 
     The wrapper mirrors the public surface of :class:`BaseLLMClient`
     so :class:`agent.core.AgentRunner` can treat it as a drop-in replacement.
     Any exception from the primary (after its own retry loop is exhausted)
-    triggers a single attempt against the fallback — except user
-    cancellations, which always propagate so the stop signal is observed
-    cleanly. The fallback path is intentionally conservative: one shot, no
-    nested retries, no automatic re-fallback on a fallback failure.
+    passes the request to the fallback, with two exceptions: user
+    cancellations, so that the stop signal is observed cleanly, and truncated
+    answers, which the runner first continues on the same model (see
+    ``answer_with_fallback``). A failure of the fallback is final.
     """
 
     # Per-call attributes the agent runner writes on the wrapper; we forward
@@ -2227,16 +2007,14 @@ class FallbackChatClient(BaseLLMClient):
     _MIRRORED_ATTRS = (
         "stop_event",
         "session_id",
-        "agent_role",
         "stream_callback",
         "require_images",
         "activity_logger",
         "run_id",
         "error_callback",
     )
-    # Per-call attributes the runner reads back after a successful chat; we
-    # copy them from whichever inner client answered so callers see the
-    # provider that actually responded.
+    # Per-call attributes the runner reads back after a chat; we copy them
+    # from whichever inner client was asked last.
     _CAPTURED_ATTRS = (
         "last_usage",
         "last_image_fallback_used",
@@ -2260,8 +2038,8 @@ class FallbackChatClient(BaseLLMClient):
             setattr(self, name, getattr(primary, name, None))
         # Seed captured-attribute defaults so reads return the same
         # values the legacy class-level ``preserve_reasoning = False``
-        # annotation did. ``_capture_result`` overwrites them after
-        # each successful chat; leaving these here keeps the
+        # annotation did. ``_ask`` overwrites them after
+        # each chat; leaving these here keeps the
         # pre-chat read contract intact without copying the primary's
         # values (which would silently override stubbed state).
         self.last_usage = None
@@ -2269,6 +2047,8 @@ class FallbackChatClient(BaseLLMClient):
         self.preserve_reasoning = False
         self.last_provider = canonical_provider(primary.settings.llm_provider)
         self.last_model_key = self._provider_model_key(primary.settings.llm_provider)
+        # One client serves one run, so each kind of failure is announced once per run.
+        self._announced_failures: set[tuple[str, int | None]] = set()
 
     def _provider_model_key(self, provider_slug: str) -> str:
         """Resolve the canonical ``<provider>:<model>`` key for a given inner provider."""
@@ -2295,16 +2075,24 @@ class FallbackChatClient(BaseLLMClient):
             except Exception:
                 pass
 
-    def _capture_result(self, client: BaseLLMClient) -> None:
-        """Copy per-call metrics from the successful inner client.
+    def close(self) -> None:
+        for client in (self._primary, self._fallback):
+            client.close()
+        super().close()
+
+    def _ask(self, client: BaseLLMClient, messages, tools, max_attempts: int | None):
+        """Let one inner client answer and copy its per-call metrics.
 
         ``preserve_reasoning`` differs between providers — copying it
         from the provider that actually answered avoids stripping
         reasoning from a successful fallback response on a
         ``True``-using provider.
         """
-        for name in self._CAPTURED_ATTRS:
-            setattr(self, name, getattr(client, name))
+        try:
+            return client.chat(messages, tools, max_attempts=max_attempts)
+        finally:
+            for name in self._CAPTURED_ATTRS:
+                setattr(self, name, getattr(client, name))
 
     def _log_fallback(self, primary_error: BaseException) -> None:
         """Best-effort record of the fallback hop."""
@@ -2360,34 +2148,56 @@ class FallbackChatClient(BaseLLMClient):
         self.last_provider = canonical_provider(self._primary.settings.llm_provider)
         self.last_model_key = self._provider_model_key(self._primary.settings.llm_provider)
         try:
-            result = self._primary.chat(
-                messages, tools, max_attempts=primary_attempts
-            )
-        except RequestCancelled:
+            return self._ask(self._primary, messages, tools, primary_attempts)
+        except (RequestCancelled, CompletionTruncatedError):
+            # The runner continues a truncated answer on the same model and
+            # asks for the fallback only when that fails.
             raise
         except Exception as primary_error:
             # Stop events raised mid-flight must still win, even if the
             # primary surfaced a different exception first.
             stop = getattr(self, "stop_event", None)
-            if stop is not None and stop.is_set():
+            if fallback_attempts == 0 or (stop is not None and stop.is_set()):
                 raise
-            self._log_fallback(primary_error)
-            if fallback_attempts == 0:
-                raise
-            self.last_provider = canonical_provider(self._fallback_label)
-            self.last_model_key = self._provider_model_key(self._fallback_label)
-            try:
-                result = self._fallback.chat(
-                    messages, tools, max_attempts=fallback_attempts
-                )
-            except RequestCancelled:
-                raise
-            except Exception as fallback_error:
-                raise fallback_error from primary_error
-            self._capture_result(self._fallback)
-            return result
-        self._capture_result(self._primary)
-        return result
+            return self._run_fallback(messages, tools, primary_error, fallback_attempts)
+
+    def answer_with_fallback(self, messages, tools, error):
+        if self.last_provider == canonical_provider(self._fallback_label):
+            raise error  # the fallback itself could not finish the answer
+        self._sync_state()
+        stop = getattr(self, "stop_event", None)
+        if stop is not None and stop.is_set():
+            raise RequestCancelled("LLM request cancelled.")
+        return self._run_fallback(messages, tools, error, None)
+
+    def _run_fallback(self, messages, tools, primary_error, max_attempts):
+        self._log_fallback(primary_error)
+        primary_key = self._provider_model_key(self._primary.settings.llm_provider)
+        fallback_key = self._provider_model_key(self._fallback_label)
+        # Partial output of the primary must not precede the fallback's answer.
+        self._notify({"type": "reset"})
+        status = getattr(primary_error, "status_code", None)
+        failure = (type(primary_error).__name__, status)
+        if failure not in self._announced_failures:
+            self._announced_failures.add(failure)
+            reason = (
+                f"HTTP {status}: {primary_error.detail}"
+                if isinstance(primary_error, LLMHTTPError)
+                else str(primary_error)
+            )
+            reason = " ".join(reason.split())[:200].rstrip(" .")
+            self._notify({
+                "type": "fallback",
+                "message": f"{primary_key} failed: {reason}. This answer comes from the fallback {fallback_key}.",
+            })
+        self.last_provider = canonical_provider(self._fallback_label)
+        self.last_model_key = fallback_key
+        try:
+            return self._ask(self._fallback, messages, tools, max_attempts)
+        except RequestCancelled:
+            raise
+        except Exception as fallback_error:
+            raise fallback_error from primary_error
 
 
 # ---------------------------------------------------------------------------
@@ -2400,15 +2210,27 @@ class ChatCompletionsClient(BaseLLMClient):
 
     Provider-specific logic (endpoint, headers, payload extras) is pushed into
     the thin subclasses via ``_endpoint``, ``_build_headers``, and
-    ``_build_payload``. The retry loop, stream parsing, and image fallback
-    are fully shared here.
+    ``_build_payload``. The request, retry loop, stream parsing, and image
+    fallback are fully shared here.
     """
 
     preserve_reasoning: bool = False
     requires_api_key: bool = True
+    _provider: str  # its name is the prefix of the client's fields in ``Settings``
 
-    def _idle_timeout(self) -> float:
-        return float(getattr(self.settings, "timeout_seconds", 300))
+    def _timeout_seconds(self) -> int:
+        """Return the limit of this client's provider, which for a fallback is not the active one."""
+        return getattr(self.settings, f"{canonical_provider(self._provider)}_timeout_seconds")
+
+    def _post(self, payload: dict[str, Any], headers: dict[str, str]) -> Any:
+        return post_with_cancel(
+            connection=self._connection,
+            url=self._endpoint(),
+            payload=payload,
+            headers=headers,
+            timeout_seconds=self._timeout_seconds(),
+            stop_event=self.stop_event,
+        )
 
     def _stream_response(self, response: Any) -> dict[str, Any]:
         with self._response_lock:
@@ -2419,14 +2241,11 @@ class ChatCompletionsClient(BaseLLMClient):
                 provider_label=self._provider_label,
                 stop_event=self.stop_event,
                 stream_callback=self.stream_callback,
-                idle_timeout=self._idle_timeout(),
+                idle_timeout=self._timeout_seconds(),
             )
             usage = result.get("usage") if isinstance(result, dict) else None
             self.last_usage = usage if isinstance(usage, dict) else None
             return result
-        except CompletionTruncatedError as trunc_err:
-            self.last_usage = trunc_err.usage if isinstance(trunc_err.usage, dict) else None
-            raise
         finally:
             with self._response_lock:
                 self._active_response = None
@@ -2458,52 +2277,3 @@ class ChatCompletionsClient(BaseLLMClient):
                 lossless=is_dataset_mode,
             )
         return attempt_payload
-
-    def _parse_non_stream_response(self, response: Any) -> dict[str, Any]:
-        if hasattr(response, "read") and callable(response.read):
-            try:
-                response.read()
-            except Exception:
-                pass
-        body = response.json()
-        self.last_usage = normalize_usage(body.get("usage")) if isinstance(body.get("usage"), dict) else None
-        choices = body.get("choices") if isinstance(body, dict) else None
-        finish_reason = choices[0].get("finish_reason") if choices else None
-        if choices and isinstance(choices[0].get("message"), dict):
-            _chk_msg = choices[0]["message"]
-            check_moderation_rejection(
-                provider_label=self._provider_label,
-                finish_reason=finish_reason,
-                content=_chk_msg.get("content"),
-                tool_calls=_chk_msg.get("tool_calls"),
-            )
-        finish_norm = str(finish_reason or "").strip().lower()
-        if choices and finish_norm in ("length", "max_tokens"):
-            msg_partial = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
-            raise CompletionTruncatedError(
-                f"{self._provider_label} completion was truncated "
-                f"(finish_reason={choices[0].get('finish_reason')!r}); no tool calls were executed. "
-                "Consider increasing 'llm.max_completion_tokens' "
-                "in config.yaml or reducing 'reasoning_effort'.",
-                partial_content=msg_partial.get("content") or "",
-                reasoning_text=msg_partial.get("reasoning") or msg_partial.get("reasoning_content") or "",
-                partial_tool_calls=msg_partial.get("tool_calls") or [],
-                provider_label=self._provider_label,
-                usage=self.last_usage,
-            )
-        if choices and isinstance(choices[0].get("message"), dict):
-            msg = choices[0]["message"]
-            r_content = msg.get("reasoning_content") or msg.get("thinking")
-            if r_content and not msg.get("reasoning"):
-                msg["reasoning"] = r_content
-            clean_text, extracted_r = extract_think_tags(
-                msg.get("content"), msg.get("reasoning")
-            )
-            if extracted_r and not msg.get("reasoning"):
-                msg["reasoning"] = extracted_r
-            msg["content"] = clean_text or None
-            msg_sig = get_thought_signature(msg)
-            for tc in msg.get("tool_calls") or []:
-                if isinstance(tc, dict):
-                    attach_thought_signature(tc, get_thought_signature(tc) or msg_sig)
-        return body

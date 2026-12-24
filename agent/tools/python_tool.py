@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from agent.llm_base import RequestCancelled
 from agent.sandbox import command as sandbox_command
 from agent.tools.process_runner import ProcessSlot, run_sandbox_subprocess, terminate
 
@@ -95,11 +96,9 @@ class PythonTool:
         """Execute Python code in an isolated, read-only bubblewrap container.
 
         Returns a dictionary containing captured ``stdout`` and evaluated ``result``.
-        Raises ``RuntimeError`` on timeout, sandbox fault, or execution failure.
+        Raises ``RuntimeError`` on timeout, sandbox fault, or execution failure,
+        and ``RequestCancelled`` when the user stopped the run.
         """
-        if self._stop_event is not None and self._stop_event.is_set():
-            raise RuntimeError("Operation cancelled before execution.")
-
         cleaned_code = code.strip() if isinstance(code, str) else ""
         if not cleaned_code:
             return {"stdout": "", "result": None}
@@ -114,9 +113,6 @@ class PythonTool:
                 workspace = Path(temporary)
                 (workspace / _SCRIPT_FILENAME).write_text(cleaned_code, encoding="utf-8")
                 (workspace / _RUNNER_FILENAME).write_text(runner_source, encoding="utf-8")
-
-                if self._stop_event is not None and self._stop_event.is_set():
-                    raise RuntimeError("Operation cancelled before execution.")
 
                 cmd, seccomp_fd = sandbox_command(
                     workspace,
@@ -136,7 +132,10 @@ class PythonTool:
                         timeout_message=(
                             f"Python calculation timed out after {PYTHON_TIMEOUT_SECONDS} seconds."
                         ),
+                        stop_event=self._stop_event,
                     )
+                except RequestCancelled:
+                    raise
                 except RuntimeError as error:
                     detail = f"Python sandbox failed: {error}"
                     _LOG.warning(detail)

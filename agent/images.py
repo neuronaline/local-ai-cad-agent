@@ -6,21 +6,16 @@ import io
 from pathlib import Path
 from uuid import uuid4
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from werkzeug.datastructures import FileStorage
 
 ALLOWED_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 1600
-# Hard ceiling on decoded pixels (header + post-decode). The previous
-# 100 MP ceiling was a decompression-bomb risk: a maliciously crafted
-# PNG could compress to <10 MB on disk yet decode to ~400 MB of RGB
-# pixels, and ``image.draft()`` is a no-op for PNG/WebP so the old
-# code path had no second-stage downsize. 10 MP RGB is ~30 MB per
-# image — comfortably within budget for the 5-image cap (max ~150 MB)
-# while still accepting legitimate reference photos that will be
-# thumbnailed down to ``MAX_IMAGE_DIMENSION`` before persistence.
-MAX_IMAGE_PIXELS = 10_000_000
+# Hard ceiling on decoded pixels, against decompression bombs: a small file can
+# decode to gigabytes. 50 MP lets phone photos through. Images are processed one
+# after the other, so the peak is one image (about 250 MB at 48 MP), not five.
+MAX_IMAGE_PIXELS = 50_000_000
 # Reject image bombs at decode time across the process.
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
@@ -51,12 +46,11 @@ def store_images(files: list[FileStorage], project_dir: Path) -> list[Path]:
                     raise ValueError(
                         f"Image dimensions exceed {MAX_IMAGE_PIXELS // 1_000_000} megapixels."
                     )
-                # ``Image.draft`` is JPEG-only (no-op for PNG/WebP),
-                # so we cannot rely on it for size reduction. Load the
-                # pixels with the tight ``MAX_IMAGE_PIXELS`` guard in
-                # effect (Pillow raises ``DecompressionBombError`` from
-                # inside ``load()`` if the decoded buffer exceeds it).
+                source_format = image.format  # lost by the transpose below
+                # JPEG only (no-op for PNG/WebP): decode at a reduced size.
+                image.draft(None, (MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION))
                 image.load()
+                image = _upright(image)
                 # Real downsize — works for every supported format and
                 # shrinks in place to fit inside the
                 # ``MAX_IMAGE_DIMENSION`` square before we hand the
@@ -66,9 +60,9 @@ def store_images(files: list[FileStorage], project_dir: Path) -> list[Path]:
                 raise ValueError(f"Invalid image: {upload.filename}") from error
             # Preserve JPEG when the user uploaded JPEG, PNG only when
             # the source is PNG. ``Pillow`` already detected the format
-            # from the file header; ``image.format`` reflects that.
+            # from the file header; ``source_format`` reflects that.
             # ``LA``/``RGBA`` are flattened to RGB for JPEG output.
-            output_format = (image.format or "PNG").upper()
+            output_format = (source_format or "PNG").upper()
             if output_format == "JPEG" and image.mode not in {"RGB", "L"}:
                 image = image.convert("RGB")
             target = project_dir / "inputs" / f"{uuid4().hex}.{output_format.lower()}"
@@ -93,6 +87,15 @@ def store_images(files: list[FileStorage], project_dir: Path) -> list[Path]:
             path.unlink(missing_ok=True)
         raise
     return stored
+
+
+def _upright(image: Image.Image) -> Image.Image:
+    """Turn the pixels as EXIF says: phone cameras store them sideways, and
+    EXIF is not kept when saving. A photo with damaged EXIF stays as it is."""
+    try:
+        return ImageOps.exif_transpose(image)
+    except Exception:  # noqa: BLE001 - Pillow raises many types for broken EXIF
+        return image
 
 
 def as_chat_image(path: Path) -> dict[str, object]:

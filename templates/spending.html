@@ -77,6 +77,7 @@
       </section>
     </main>
 
+    <script src="{{ url_for('static', filename='js/stream-events.js') }}?v={{ cache_bust }}"></script>
     <script src="{{ url_for('static', filename='js/stream-client.js') }}?v={{ cache_bust }}"></script>
     <script type="module" src="{{ url_for('static', filename='js/spending.js') }}?v={{ cache_bust }}"></script>
   </body>

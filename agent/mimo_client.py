@@ -13,7 +13,6 @@ from typing import Any
 from agent.llm_base import (
     ChatCompletionsClient,
     is_continuation_messages,
-    post_with_cancel,
 )
 from agent.settings import Settings
 
@@ -22,6 +21,7 @@ API_KEY_ENV = "MIMO_API_KEY"
 
 
 class MiMoClient(ChatCompletionsClient):
+    _provider = "mimo"
     # Preserving reasoning blocks is critical for tool use continuity on Xiaomi MiMo:
     # the MiMo API contract strictly requires passing back historical reasoning_content
     # on assistant messages that executed tool calls when thinking mode is enabled.
@@ -102,15 +102,3 @@ class MiMoClient(ChatCompletionsClient):
             )
 
         return payload
-
-    def _idle_timeout(self) -> float:
-        return float(self.settings.mimo_timeout_seconds)
-
-    def _post(self, payload: dict[str, Any], headers: dict[str, str]) -> Any:
-        return post_with_cancel(
-            url=self._endpoint(),
-            payload=payload,
-            headers=headers,
-            timeout_seconds=self.settings.mimo_timeout_seconds,
-            stop_event=self.stop_event,
-        )

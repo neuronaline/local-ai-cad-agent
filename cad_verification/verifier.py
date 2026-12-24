@@ -501,47 +501,16 @@ class CadVerifier:
             )
 
         # 8. Lexical scope block reassignment detection (per enclosing scope)
-        assign_pat = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)")
+        assign_pattern = r"([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)"
         shadow_hits: dict[tuple[str, int], tuple[int, str]] = {}
         for base_offset, scope_code in self._extract_lexical_scopes(stmt_clean_code):
-            scope_vars: set[str] = set()
-            b_d = 0
-            p_d = 0
-            k_d = 0
-            stmt_ready = True
-            i = 0
-            code_len = len(scope_code)
-            while i < code_len:
-                ch = scope_code[i]
-                if ch == "(":
-                    p_d += 1
-                    stmt_ready = False
-                elif ch == ")":
-                    p_d = max(0, p_d - 1)
-                elif ch == "[":
-                    k_d += 1
-                    stmt_ready = False
-                elif ch == "]":
-                    k_d = max(0, k_d - 1)
-                elif ch == "{":
-                    b_d += 1
-                    stmt_ready = True
-                elif ch == "}":
-                    b_d = max(0, b_d - 1)
-                    stmt_ready = True
-                elif ch == ";":
-                    if b_d == 0 and p_d == 0 and k_d == 0:
-                        stmt_ready = True
-                elif not ch.isspace():
-                    if b_d == 0 and p_d == 0 and k_d == 0 and stmt_ready:
-                        assign_m = assign_pat.match(scope_code, i)
-                        if assign_m:
-                            var = assign_m.group(1)
-                            if var not in ("EPS", "eps", "epsilon"):
-                                scope_vars.add(var)
-                            i = assign_m.end() - 1
-                    stmt_ready = False
-                i += 1
+            scope_vars = {
+                name
+                for name, _start, _end, depth in OpenScadPreflight.iter_assignments(
+                    scope_code, name_pattern=assign_pattern
+                )
+                if depth == 0 and name not in ("EPS", "eps", "epsilon")
+            }
 
             if not scope_vars:
                 continue
@@ -563,38 +532,14 @@ class CadVerifier:
                 after_block = scope_code[cur_idx:]
                 block_span_len = cur_idx - start_idx
 
-                # Scan inner_content for statement-level assignments (in_p == 0 and in_k == 0)
-                inner_assigns: list[tuple[str, int, int]] = []
-                in_p = 0
-                in_k = 0
-                in_ready = True
-                j = 0
-                inner_len = len(inner_content)
-                while j < inner_len:
-                    ch = inner_content[j]
-                    if ch == "(":
-                        in_p += 1
-                        in_ready = False
-                    elif ch == ")":
-                        in_p = max(0, in_p - 1)
-                    elif ch == "[":
-                        in_k += 1
-                        in_ready = False
-                    elif ch == "]":
-                        in_k = max(0, in_k - 1)
-                    elif ch in (";", "{", "}"):
-                        if in_p == 0 and in_k == 0:
-                            in_ready = True
-                    elif not ch.isspace():
-                        if in_p == 0 and in_k == 0 and in_ready:
-                            m_in = assign_pat.match(inner_content, j)
-                            if m_in:
-                                v_name = m_in.group(1)
-                                if v_name in scope_vars:
-                                    inner_assigns.append((v_name, j, m_in.end()))
-                                j = m_in.end() - 1
-                        in_ready = False
-                    j += 1
+                # Statement-level assignments inside the block, at any brace depth
+                inner_assigns = [
+                    (name, start, end)
+                    for name, start, end, _depth in OpenScadPreflight.iter_assignments(
+                        inner_content, name_pattern=assign_pattern
+                    )
+                    if name in scope_vars
+                ]
 
                 for var, var_pos, rhs_start in inner_assigns:
                     var_read_pat = rf"\b{re.escape(var)}\b(?!\s*=(?!=))"
@@ -694,6 +639,112 @@ class CadVerifier:
         precomputed_metrics: dict[str, Any] | None = None,
         model_code: str = "",
     ) -> tuple[list[Finding], dict[str, Any]]:
+        metrics, load_findings, failed_meta = self._load_mesh_metrics(stl_path, precomputed_metrics, model_code)
+        if metrics is None:
+            return load_findings, failed_meta
+
+        dims_raw = metrics.get("dimensions_mm")
+        axes = dims_raw if isinstance(dims_raw, dict) else {}
+        dim_x = float(axes.get("x", 0) or 0)
+        dim_y = float(axes.get("y", 0) or 0)
+        dim_z = float(axes.get("z", 0) or 0)
+        volume = float(metrics.get("volume_mm3", 0.0) or 0.0)
+        raw_vol_val = metrics.get("raw_volume")
+        raw_volume = float(volume if raw_vol_val is None else raw_vol_val)
+        boundary_edges = int(metrics.get("boundary_edges", 0) or 0)
+        multi_face_edges = int(metrics.get("multi_face_edges", 0) or 0)
+        solid_count = int(metrics.get("solid_count", 1) or 0)
+        vertex_count = int(metrics.get("vertex_count", 0) or 0)
+        triangle_count = int(metrics.get("triangle_count", 0) or 0)
+        inconsistent_winding_edges = int(metrics.get("inconsistent_winding_edges", 0) or 0)
+        floating_solid_count = int(metrics.get("floating_solid_count", 0) or 0)
+        solids_min_z = metrics.get("solids_min_z") or []
+        printability = metrics.get("printability") or {}
+
+        findings = self._compiler_warning_findings(metrics, model_code)
+
+        if (vertex_count == 0 or triangle_count == 0) and volume <= 0.0001:
+            findings.append(
+                Finding(
+                    category="CRITICAL",
+                    code="EMPTY_MESH",
+                    message="The compiled mesh contains zero vertices or triangles.",
+                    impact="OpenSCAD produced an empty shape.",
+                )
+            )
+            return findings, {"exists": True, "valid": False}
+
+        # Non-finite values are reported by the bounds check and count as zero from here on.
+        is_finite_geom = all(math.isfinite(d) for d in (dim_x, dim_y, dim_z)) and math.isfinite(volume)
+        if not is_finite_geom:
+            dim_x = dim_x if math.isfinite(dim_x) else 0.0
+            dim_y = dim_y if math.isfinite(dim_y) else 0.0
+            dim_z = dim_z if math.isfinite(dim_z) else 0.0
+            volume = volume if math.isfinite(volume) else 0.0
+        dims = (dim_x, dim_y, dim_z)
+        nozzle_spec = parse_nozzle_spec(self.user_nozzle)
+        nozzle_dia = float(nozzle_spec.get("diameter_mm") or 0.40)
+        is_watertight = boundary_edges == 0 and multi_face_edges == 0
+
+        findings.extend(self._bounds_findings(dims, is_finite_geom, nozzle_dia))
+        findings.extend(
+            self._topology_findings(
+                metrics,
+                volume=volume,
+                raw_volume=raw_volume,
+                is_finite_geom=is_finite_geom,
+                boundary_edges=boundary_edges,
+                multi_face_edges=multi_face_edges,
+                inconsistent_winding_edges=inconsistent_winding_edges,
+            )
+        )
+        findings.extend(
+            self._floating_part_findings(
+                metrics,
+                is_assembly=is_assembly,
+                solid_count=solid_count,
+                floating_solid_count=floating_solid_count,
+                solids_min_z=solids_min_z,
+            )
+        )
+        findings.extend(
+            self._printability_findings(
+                metrics,
+                is_assembly=is_assembly,
+                is_orientable_manifold=is_watertight and inconsistent_winding_edges == 0,
+                dims=dims,
+                volume=volume,
+                nozzle_dia=nozzle_dia,
+            )
+        )
+
+        mesh_meta = {
+            "exists": True,
+            "watertight": is_watertight,
+            "solid_count": solid_count,
+            "floating_solid_count": floating_solid_count,
+            "solids_min_z": solids_min_z,
+            "volume_mm3": round(volume, 2),
+            "dimensions_mm": {
+                "x": round(dim_x, 2),
+                "y": round(dim_y, 2),
+                "z": round(dim_z, 2),
+            },
+            "triangle_count": triangle_count,
+            "vertex_count": vertex_count,
+            "boundary_edge_count": boundary_edges,
+            "non_manifold_edge_count": multi_face_edges,
+            "printability": printability,
+        }
+        return findings, mesh_meta
+
+    def _load_mesh_metrics(
+        self,
+        stl_path: Path,
+        precomputed_metrics: dict[str, Any] | None,
+        model_code: str,
+    ) -> tuple[dict[str, Any] | None, list[Finding], dict[str, Any]]:
+        """Return ``(metrics, [], {})``, or ``(None, findings, mesh_meta)`` if there are none."""
         findings: list[Finding] = []
         self._check_cancelled()
 
@@ -710,7 +761,7 @@ class CadVerifier:
                     impact="Mesh topology and 3D geometry cannot be verified.",
                 )
             )
-            return findings, {"exists": False}
+            return None, findings, {"exists": False}
 
         metrics_file = self.project_dir / ".cad_metrics.json"
         if cached_metrics is None and metrics_file.is_file():
@@ -764,7 +815,7 @@ class CadVerifier:
                         impact="STL file is malformed or unreadable.",
                     )
                 )
-                return findings, {"exists": True, "valid": False}
+                return None, findings, {"exists": True, "valid": False}
 
             if len(vertices) == 0 or len(triangles) == 0:
                 findings.append(
@@ -775,7 +826,7 @@ class CadVerifier:
                         impact="OpenSCAD produced an empty shape.",
                     )
                 )
-                return findings, {"exists": True, "valid": False}
+                return None, findings, {"exists": True, "valid": False}
 
             self._check_cancelled()
             try:
@@ -789,24 +840,14 @@ class CadVerifier:
                         impact="STL mesh topology calculation failed.",
                     )
                 )
-                return findings, {"exists": True, "valid": False}
+                return None, findings, {"exists": True, "valid": False}
 
-        dims_raw = cached_metrics.get("dimensions_mm")
-        dims = dims_raw if isinstance(dims_raw, dict) else {}
-        dim_x = float(dims.get("x", 0) or 0)
-        dim_y = float(dims.get("y", 0) or 0)
-        dim_z = float(dims.get("z", 0) or 0)
-        volume = float(cached_metrics.get("volume_mm3", 0.0) or 0.0)
-        raw_vol_val = cached_metrics.get("raw_volume")
-        raw_volume = float(volume if raw_vol_val is None else raw_vol_val)
-        boundary_edges = int(cached_metrics.get("boundary_edges", 0) or 0)
-        multi_face_edges = int(cached_metrics.get("multi_face_edges", 0) or 0)
-        solid_count = int(cached_metrics.get("solid_count", 1) or 0)
-        vertex_count = int(cached_metrics.get("vertex_count", 0) or 0)
-        triangle_count = int(cached_metrics.get("triangle_count", 0) or 0)
+        return cached_metrics, findings, {}
 
-        # 0. OpenSCAD compiler diagnostics captured during execution
-        raw_cw_list = cached_metrics.get("compiler_warnings")
+    def _compiler_warning_findings(self, metrics: dict[str, Any], model_code: str) -> list[Finding]:
+        """OpenSCAD compiler diagnostics captured during execution."""
+        findings: list[Finding] = []
+        raw_cw_list = metrics.get("compiler_warnings")
         compiler_warnings_list = raw_cw_list if isinstance(raw_cw_list, list) else []
         verifier_model_code = model_code if len(model_code) <= 100_000 else ""
         if compiler_warnings_list and not model_code:
@@ -876,22 +917,14 @@ class CadVerifier:
                         suggestion=bosl2_sig_hints[0] if bosl2_sig_hints else None,
                     )
                 )
+        return findings
 
-        if (vertex_count == 0 or triangle_count == 0) and volume <= 0.0001:
-            findings.append(
-                Finding(
-                    category="CRITICAL",
-                    code="EMPTY_MESH",
-                    message="The compiled mesh contains zero vertices or triangles.",
-                    impact="OpenSCAD produced an empty shape.",
-                )
-            )
-            return findings, {"exists": True, "valid": False}
-
-        # 1. Bounding box & non-zero dimensions
-        is_finite_geom = all(math.isfinite(d) for d in (dim_x, dim_y, dim_z)) and math.isfinite(volume)
-        nozzle_spec = parse_nozzle_spec(self.user_nozzle)
-        nozzle_dia = float(nozzle_spec.get("diameter_mm") or 0.40)
+    def _bounds_findings(
+        self, dims: tuple[float, float, float], is_finite_geom: bool, nozzle_dia: float
+    ) -> list[Finding]:
+        """Bounding box, build volume and minimum printable size."""
+        findings: list[Finding] = []
+        dim_x, dim_y, dim_z = dims
 
         if not is_finite_geom:
             findings.append(
@@ -902,10 +935,6 @@ class CadVerifier:
                     impact="Invalid floating-point geometry.",
                 )
             )
-            dim_x = dim_x if math.isfinite(dim_x) else 0.0
-            dim_y = dim_y if math.isfinite(dim_y) else 0.0
-            dim_z = dim_z if math.isfinite(dim_z) else 0.0
-            volume = volume if math.isfinite(volume) else 0.0
         elif any(d <= 0.0001 for d in (dim_x, dim_y, dim_z)):
             findings.append(
                 Finding(
@@ -922,15 +951,17 @@ class CadVerifier:
                 if printer_spec.get("bed_explicit"):
                     bed_x = float(printer_spec.get("bed_x_mm") or 256.0)
                     bed_y = float(printer_spec.get("bed_y_mm") or 256.0)
+                    bed_z = printer_spec["bed_z_mm"]  # None: not known
                     fits_normal = dim_x <= bed_x and dim_y <= bed_y
                     fits_rotated = dim_x <= bed_y and dim_y <= bed_x
-                    if not (fits_normal or fits_rotated):
+                    if not (fits_normal or fits_rotated) or (bed_z and dim_z > bed_z):
+                        volume = f"{bed_x:.1f} × {bed_y:.1f}" + (f" × {bed_z:.1f}" if bed_z else "")
                         findings.append(
                             Finding(
                                 category="WARNING",
                                 code="BUILD_VOLUME_EXCEEDED",
-                                message=f"Model dimensions ({dim_x:.1f} × {dim_y:.1f} mm) exceed build plate bounds ({bed_x:.1f} × {bed_y:.1f} mm) for {self.user_printer}.",
-                                impact="The model will not fit on the configured 3D printer bed without scaling or splitting.",
+                                message=f"Model dimensions ({dim_x:.1f} × {dim_y:.1f} × {dim_z:.1f} mm) exceed the build volume ({volume} mm) of {self.user_printer}.",
+                                impact="The model will not fit into the configured 3D printer without scaling or splitting.",
                             )
                         )
 
@@ -959,9 +990,23 @@ class CadVerifier:
                         impact="Models thinner than one print layer may slice empty in FDM slicers.",
                     )
                 )
+        return findings
 
+    @staticmethod
+    def _topology_findings(
+        metrics: dict[str, Any],
+        *,
+        volume: float,
+        raw_volume: float,
+        is_finite_geom: bool,
+        boundary_edges: int,
+        multi_face_edges: int,
+        inconsistent_winding_edges: int,
+    ) -> list[Finding]:
+        """Volume sign, manifold edges, winding, cavities and boolean debris."""
+        findings: list[Finding] = []
         # 2. Signed Polyhedron Volume
-        inverted_comp_count = int(cached_metrics.get("inverted_component_count", 0) or 0)
+        inverted_comp_count = int(metrics.get("inverted_component_count", 0) or 0)
         if is_finite_geom:
             if volume <= 0.0001:
                 findings.append(
@@ -983,7 +1028,6 @@ class CadVerifier:
                 )
 
         # 3. Watertight Manifold Edge-sharing Check & Winding Orientation
-        is_watertight = boundary_edges == 0 and multi_face_edges == 0
         if boundary_edges > 0:
             findings.append(
                 Finding(
@@ -1003,7 +1047,6 @@ class CadVerifier:
                 )
             )
 
-        inconsistent_winding_edges = int(cached_metrics.get("inconsistent_winding_edges", 0) or 0)
         if inconsistent_winding_edges > 0:
             findings.append(
                 Finding(
@@ -1014,7 +1057,7 @@ class CadVerifier:
                 )
             )
 
-        trapped_cavities = cached_metrics.get("trapped_cavities") or []
+        trapped_cavities = metrics.get("trapped_cavities") or []
         if trapped_cavities:
             cav_descs = [
                 f"Vol: {c.get('volume_mm3', 0)} mm³, Z: [{c.get('min_z', 0)}..{c.get('max_z', 0)}] mm"
@@ -1029,7 +1072,7 @@ class CadVerifier:
                 )
             )
 
-        micro_debris_count = int(cached_metrics.get("micro_debris_count", 0) or 0)
+        micro_debris_count = int(metrics.get("micro_debris_count", 0) or 0)
         if micro_debris_count >= 5:
             findings.append(
                 Finding(
@@ -1039,14 +1082,20 @@ class CadVerifier:
                     impact="Repeated coplanar cutter surfaces or boolean slivers detected; add EPS overlap to cutters.",
                 )
             )
+        return findings
 
-        # 4. Floating Part Check (advisory WARNING so intentional assemblies are never hard-blocked)
-        floating_solid_count = int(cached_metrics.get("floating_solid_count", 0) or 0)
-        solids_min_z = cached_metrics.get("solids_min_z") or []
-        printability = cached_metrics.get("printability") or {}
-        floating_solids = cached_metrics.get("floating_solids") or []
-        components_raw = cached_metrics.get("components")
-        components = components_raw if isinstance(components_raw, list) else []
+    @staticmethod
+    def _floating_part_findings(
+        metrics: dict[str, Any],
+        *,
+        is_assembly: bool,
+        solid_count: int,
+        floating_solid_count: int,
+        solids_min_z: list[float],
+    ) -> list[Finding]:
+        """Advisory only, so intentional assemblies are never hard-blocked."""
+        findings: list[Finding] = []
+        floating_solids = metrics.get("floating_solids") or []
 
         if solid_count > 1 and not is_assembly and floating_solid_count > 0:
             if floating_solids:
@@ -1072,10 +1121,26 @@ class CadVerifier:
                     ),
                 )
             )
+        return findings
 
-        # 5. Printability, Per-Component Stability, Ceiling & Wall Thickness Checks (all advisory)
-        # Root-cause gating: skip orientation- and volume-dependent printability checks when topology is invalid.
-        is_orientable_manifold = is_watertight and inconsistent_winding_edges == 0
+    @staticmethod
+    def _printability_findings(
+        metrics: dict[str, Any],
+        *,
+        is_assembly: bool,
+        is_orientable_manifold: bool,
+        dims: tuple[float, float, float],
+        volume: float,
+        nozzle_dia: float,
+    ) -> list[Finding]:
+        """Per-component stability, overhang, ceiling and wall thickness checks (all advisory)."""
+        findings: list[Finding] = []
+        printability = metrics.get("printability") or {}
+        solids_min_z = metrics.get("solids_min_z") or []
+        components_raw = metrics.get("components")
+        components = components_raw if isinstance(components_raw, list) else []
+
+        # Root-cause gating: skip orientation- and volume-dependent checks when topology is invalid.
         if not is_orientable_manifold:
             findings.append(
                 Finding(
@@ -1248,7 +1313,7 @@ class CadVerifier:
             elif (
                 surf_area > 0
                 and volume > 0
-                and not any(d <= 0.0001 for d in (dim_x, dim_y, dim_z))
+                and not any(d <= 0.0001 for d in dims)
                 and (not has_numeric_wall or min_wall_t < nozzle_dia)
             ):
                 effective_t = 2.0 * volume / surf_area
@@ -1261,23 +1326,4 @@ class CadVerifier:
                             impact="Thin shells may slice poorly or print fragile.",
                         )
                     )
-
-        mesh_meta = {
-            "exists": True,
-            "watertight": is_watertight,
-            "solid_count": solid_count,
-            "floating_solid_count": floating_solid_count,
-            "solids_min_z": solids_min_z,
-            "volume_mm3": round(volume, 2),
-            "dimensions_mm": {
-                "x": round(dim_x, 2),
-                "y": round(dim_y, 2),
-                "z": round(dim_z, 2),
-            },
-            "triangle_count": triangle_count,
-            "vertex_count": vertex_count,
-            "boundary_edge_count": boundary_edges,
-            "non_manifold_edge_count": multi_face_edges,
-            "printability": printability,
-        }
-        return findings, mesh_meta
+        return findings

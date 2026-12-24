@@ -378,9 +378,19 @@ function scheduleProjectsReload() {
 
 function initStream() {
   // No project scope: the dashboard needs every project's lifecycle events.
+  let streamHadError = false;
   window.connectSharedStream({
+    onOpen: () => {
+      if (streamHadError) {
+        streamHadError = false;
+        loadProjects();
+      }
+    },
+    onError: () => {
+      streamHadError = true;
+    },
     onEvent: (type, data) => {
-      if (type === 'project_created' || type === 'project_deleted' || type === 'project_renamed') {
+      if (['project_created', 'project_deleted', 'project_renamed', 'stream_reset'].includes(type)) {
         loadProjects();
       } else if (type === 'preview_updated' || type === 'revision_updated') {
         scheduleProjectsReload();

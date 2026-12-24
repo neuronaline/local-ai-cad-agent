@@ -1,6 +1,7 @@
 """Configuration loading for the local CAD agent."""
 from __future__ import annotations
 
+import difflib
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -9,57 +10,14 @@ from typing import Any
 
 import yaml
 
+from agent.providers import EFFORT_LEVELS, PROVIDERS, find_provider, reasoning_efforts
+
 _LOG = logging.getLogger(__name__)
 _WARNED_KEYS: set[str] = set()
 
-REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
-LLM_PROVIDERS = {
-    "openrouter",
-    "openai",
-    "ollama",
-    "gemini",
-    "google",
-    "vertex",
-    "gcloud",
-    "aistudio",
-    "google_ai_studio",
-    "google-ai-studio",
-    "ai_studio",
-    "mimo",
-    "xiaomi",
-    "xiaomi_mimo",
-    "xiaomi-mimo",
-}
-_PROVIDER_ALIASES = {
-    "google": "gemini",
-    "gcloud": "vertex",
-    "aistudio": "gemini",
-    "google_ai_studio": "gemini",
-    "google-ai-studio": "gemini",
-    "ai_studio": "gemini",
-    "xiaomi": "mimo",
-    "xiaomi_mimo": "mimo",
-    "xiaomi-mimo": "mimo",
-    "xiaomi mimo": "mimo",
-}
-PROVIDER_LABELS = {
-    "openrouter": "OpenRouter",
-    "openai": "OpenAI",
-    "ollama": "Ollama",
-    "gemini": "Google AI Studio",
-    "vertex": "Google Cloud Vertex AI",
-    "google": "Google AI Studio",
-    "aistudio": "Google AI Studio",
-    "google_ai_studio": "Google AI Studio",
-    "google-ai-studio": "Google AI Studio",
-    "ai_studio": "Google AI Studio",
-    "gcloud": "Google Cloud Vertex AI",
-    "mimo": "Xiaomi MiMo",
-    "xiaomi": "Xiaomi MiMo",
-    "xiaomi_mimo": "Xiaomi MiMo",
-    "xiaomi-mimo": "Xiaomi MiMo",
-    "xiaomi mimo": "Xiaomi MiMo",
-}
+REASONING_EFFORTS = set(EFFORT_LEVELS)
+LLM_PROVIDERS = {name for provider in PROVIDERS for name in (provider.slug, *provider.aliases)}
+PROVIDER_LABELS = {provider.slug: provider.label for provider in PROVIDERS}
 # Built-in default model per provider when config.yaml lists none.
 _BUILTIN_MODELS = {
     "gemini": "gemini-3.8-flash",
@@ -71,8 +29,8 @@ _BUILTIN_MODELS = {
 
 def canonical_provider(provider: str) -> str:
     """Map provider aliases (``google``, ``gcloud``) to their canonical slug."""
-    slug = provider.strip().lower()
-    return _PROVIDER_ALIASES.get(slug, slug)
+    found = find_provider(provider)
+    return found.slug if found else provider.strip().lower()
 
 
 @dataclass(frozen=True)
@@ -105,6 +63,7 @@ class ModelOption:
             "model": self.model,
             "label": self.label,
             "reasoning_effort": self.reasoning_effort,
+            "efforts": list(reasoning_efforts(self.provider, self.model)),
             "context_length": self.context_length,
         }
 
@@ -119,6 +78,7 @@ class Settings:
     openrouter_timeout_seconds: int = 300
     host: str = "127.0.0.1"
     port: int = 8000
+    server_allowed_hosts: tuple[str, ...] = ()  # extra names accepted in the Host header
     openrouter_app_title: str = "Local AI CAD Agent"
     openrouter_app_url: str = ""
     openrouter_session_prefix: str = "local-ai-cad-agent"
@@ -137,10 +97,8 @@ class Settings:
     openrouter_provider_order: tuple[str, ...] = ()
     # ── LLM provider selection ──
     llm_provider: str = "openrouter"
-    # Optional secondary provider. When set, a transient LLM failure (network,
-    # rate limit, server error, …) on the primary client triggers a single
-    # retry against this fallback before the agent surfaces an error. User
-    # cancellations never fall back. Leave as the empty string to disable.
+    # Optional secondary provider that is asked when a request to the primary one
+    # fails for good. User cancellations never fall back. Empty disables it.
     llm_fallback_provider: str = ""
     # OpenAI Chat Completions adapter.
     openai_base_url: str = "https://api.openai.com/v1"
@@ -157,7 +115,7 @@ class Settings:
     gemini_model: str = "gemini-3.8-flash"
     gemini_timeout_seconds: int = 300
     gemini_reasoning_effort: str | None = None
-    gemini_store: bool = True
+    gemini_store: bool = False
     gemini_auth_mode: str = "api_key"  # "api_key" | "gcloud"
     gemini_project_id: str = ""
     gemini_location: str = "us-central1"
@@ -250,22 +208,6 @@ class Settings:
             return self.mimo_reasoning_effort
         return self.openrouter_reasoning_effort
 
-    @property
-    def timeout_seconds(self) -> int:
-        """Return the timeout in seconds of the active provider."""
-        provider = canonical_provider(self.llm_provider)
-        if provider == "openai":
-            return self.openai_timeout_seconds
-        if provider == "ollama":
-            return self.ollama_timeout_seconds
-        if provider == "gemini":
-            return self.gemini_timeout_seconds
-        if provider == "vertex":
-            return self.vertex_timeout_seconds
-        if provider == "mimo":
-            return self.mimo_timeout_seconds
-        return self.openrouter_timeout_seconds
-
 
 def with_reasoning_effort(settings: Settings, effort: str | None) -> Settings:
     """Return a copy of ``settings`` with reasoning effort updated for the active provider."""
@@ -324,27 +266,6 @@ def with_model_selection(settings: Settings, model_key: str) -> Settings:
     return replace(settings, **updates)
 
 
-def with_user_preferences(
-    settings: Settings,
-    *,
-    printer: str | None = None,
-    nozzle: str | None = None,
-    filament: str | None = None,
-    additional_info: str | None = None,
-) -> Settings:
-    """Return a copy of ``settings`` with user hardware and printing preferences updated."""
-    updates: dict[str, Any] = {}
-    if printer is not None:
-        updates["user_printer"] = str(printer).strip()
-    if nozzle is not None:
-        updates["user_nozzle"] = str(nozzle).strip()
-    if filament is not None:
-        updates["user_filament"] = str(filament).strip()
-    if additional_info is not None:
-        updates["user_additional_info"] = str(additional_info).strip()
-    return replace(settings, **updates) if updates else settings
-
-
 def _read_yaml(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -362,12 +283,34 @@ def _strict_bool(value: Any, name: str) -> bool:
     raise TypeError(f"{name} must be true or false, got {value!r} (quoted booleans like \"false\" are not supported).")
 
 
+def bare_hostname(value: str) -> str:
+    """Return the lower-case host of a Host or Origin header value, without port."""
+    value = value.split("://")[-1].split("/")[0].strip().lower()
+    if value.startswith("["):
+        value = value[1:].split("]")[0]  # [::1]:8000
+    elif value.count(":") == 1:
+        value = value.split(":")[0]
+    return value.split("%")[0]  # zone of a link-local IPv6 address
+
+
+def _host_names(value: Any, name: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise TypeError(f"{name} must be a list of host names.")
+    return tuple(host for host in (bare_hostname(str(item)) for item in value) if host)
+
+
 def _reject_unknown(mapping: Any, allowed: set[str], namespace: str) -> None:
     if not isinstance(mapping, dict):
         raise TypeError(f"{namespace} must be a mapping.")
-    unknown = sorted(set(mapping) - allowed)
+    unknown = sorted(set(mapping) - allowed, key=str)
     if unknown:
-        raise ValueError(f"Unknown {namespace} setting(s): {', '.join(unknown)}")
+        named = []
+        for key in unknown:
+            close = difflib.get_close_matches(str(key), sorted(allowed), n=1)
+            named.append(f"{key} (did you mean {close[0]}?)" if close else str(key))
+        raise ValueError(f"Unknown {namespace} setting(s): {', '.join(named)}")
 
 
 # Settings that are still accepted for backwards compatibility but are no
@@ -495,6 +438,21 @@ def _validate_auth_mode(val: Any, field_name: str) -> str:
 _MODEL_KEYS = {"label", "reasoning_effort", "context_length"}
 _OPENROUTER_MODEL_KEYS = _MODEL_KEYS | {"providers", "force_provider", "reasoning_max_tokens"}
 _MIMO_MODEL_KEYS = _MODEL_KEYS | {"thinking", "think"}
+_TOP_LEVEL_KEYS = LLM_PROVIDERS | {
+    "workspace_root", "llm", "server", "ui", "agent", "review", "viewer", "user", "openscad",
+}
+_OPENROUTER_KEYS = {
+    "base_url", "timeout_seconds", "app_title", "app_url", "session_prefix", "enable_anthropic_cache",
+    "enable_gemini_cache", "reasoning_effort", "reasoning_max_tokens", "reasoning", "provider",
+    "force_provider", "provider_order", "model", "models", "context_length",
+}
+_OPENAI_KEYS = {"base_url", "timeout_seconds", "reasoning_effort", "model", "models", "context_length"}
+
+
+def _provider_section(config: dict[str, Any], slug: str) -> Any:
+    """The provider's config block, written under its slug or one of its aliases."""
+    names = (slug, *find_provider(slug).aliases)
+    return next((config[name] for name in names if config.get(name)), {})
 
 
 def _parse_model_options(
@@ -577,34 +535,28 @@ def _parse_model_options(
 def load_settings(project_root: Path | None = None) -> Settings:
     project_root = project_root or Path(__file__).resolve().parents[1]
     config = _read_yaml(project_root / "config.yaml")
+    _reject_unknown(config, _TOP_LEVEL_KEYS, "top-level")
     llm = config.get("llm") or {}
     _reject_unknown(llm, {"provider", "fallback_provider", "max_completion_tokens"}, "llm")
     openrouter = config.get("openrouter") or {}
+    _reject_unknown(openrouter, _OPENROUTER_KEYS, "openrouter")
     openai = config.get("openai") or {}
+    _reject_unknown(openai, _OPENAI_KEYS, "openai")
     ollama = config.get("ollama") or {}
-    gemini = (
-        config.get("gemini")
-        or config.get("google")
-        or config.get("aistudio")
-        or config.get("google_ai_studio")
-        or config.get("google-ai-studio")
-        or config.get("ai_studio")
-        or {}
-    )
-    vertex = config.get("vertex") or config.get("gcloud") or {}
-    mimo = (
-        config.get("mimo")
-        or config.get("xiaomi")
-        or config.get("xiaomi_mimo")
-        or config.get("xiaomi-mimo")
-        or {}
-    )
+    gemini = _provider_section(config, "gemini")
+    vertex = _provider_section(config, "vertex")
+    mimo = _provider_section(config, "mimo")
     server = config.get("server") or {}
+    _reject_unknown(server, {"host", "port", "allowed_hosts"}, "server")
     ui = config.get("ui") or {}
+    _reject_unknown(ui, {"show_info_messages"}, "ui")
     agent = config.get("agent") or {}
     review = config.get("review") or {}
     viewer = config.get("viewer") or {}
-    viewer_grid = viewer.get("grid") or {} if isinstance(viewer, dict) else {}
+    _reject_unknown(viewer, {"grid"}, "viewer")
+    viewer_grid = viewer.get("grid") or {}
+    if isinstance(viewer_grid, dict):  # a bare number is the size
+        _reject_unknown(viewer_grid, {"size", "divisions", "extent"}, "viewer.grid")
     user_cfg = config.get("user") or {}
     _reject_unknown(
         user_cfg,
@@ -839,6 +791,7 @@ def load_settings(project_root: Path | None = None) -> Settings:
         openrouter_timeout_seconds=_validate_timeout_seconds(openrouter.get("timeout_seconds"), "openrouter.timeout_seconds"),
         host=str(server.get("host", "127.0.0.1")),
         port=_validate_port(server.get("port", 8000), "server.port"),
+        server_allowed_hosts=_host_names(server.get("allowed_hosts"), "server.allowed_hosts"),
         openrouter_app_title=str(openrouter.get("app_title", "Local AI CAD Agent")),
         openrouter_app_url=str(openrouter.get("app_url", "")).rstrip("/"),
         openrouter_session_prefix=str(openrouter.get("session_prefix", "local-ai-cad-agent")),
@@ -860,7 +813,7 @@ def load_settings(project_root: Path | None = None) -> Settings:
         gemini_base_url=str(gemini.get("base_url") or "https://generativelanguage.googleapis.com").rstrip("/"),
         gemini_timeout_seconds=_validate_timeout_seconds(gemini.get("timeout_seconds"), "gemini.timeout_seconds"),
         gemini_reasoning_effort=provider_defaults["gemini"].reasoning_effort,
-        gemini_store=_strict_bool(gemini.get("store", True), "gemini.store"),
+        gemini_store=_strict_bool(gemini.get("store", False), "gemini.store"),
         gemini_auth_mode=_validate_auth_mode(gemini.get("auth_mode"), "gemini.auth_mode"),
         gemini_project_id=str(gemini.get("project_id") or "").strip(),
         gemini_location=str(gemini.get("location") or "us-central1").strip(),

@@ -25,6 +25,10 @@ let codeDirty = false;
 // True while this tab's own PUT is in flight: its ``revision_updated`` echo
 // can arrive before the response clears ``codeDirty``.
 let saveInFlight = false;
+let restoreInFlight = false;
+// Set while the file could not be shown; nothing typed then may replace it.
+let loadFailed = false;
+let loadSequence = 0;
 let lastGutterLineCount = 0;
 const REMOTE_CONFLICT_NOTE = ' · remote revision saved, unsaved edits kept';
 
@@ -95,38 +99,66 @@ export function handleRemoteRevision() {
     loadModelCode();
     return false;
   }
+  // The user has just agreed to let this restore replace the unsaved text.
+  if (restoreInFlight) return false;
   if (!codeStats || codeStats.textContent.endsWith(REMOTE_CONFLICT_NOTE)) return false;
   codeStats.textContent += REMOTE_CONFLICT_NOTE;
   return true;
 }
 
-export async function loadModelCode() {
+function applyReadOnly() {
+  if (codeEditor) codeEditor.readOnly = restoreInFlight || loadFailed;
+}
+
+/** While a restore runs, the editor takes no input that the restored text would overwrite. */
+export function setRestoreInFlight(active) {
+  restoreInFlight = active;
+  applyReadOnly();
+}
+
+function showCode(code, problem = '') {
+  codeEditor.value = code;
+  codeDirty = false;
+  loadFailed = Boolean(problem);
+  // The empty editor's "not found" hint would be wrong for a file that cannot be read.
+  codeEditor.placeholder = problem ? '' : '// No model.scad found';
+  applyReadOnly();
+  updateCodeStats();
+  if (problem && codeStats) codeStats.textContent = problem;
+}
+
+/**
+ * Fill the editor from disk. Unless ``force`` is set, text that is unsaved or
+ * changed during the request stays, and only the latest request may apply.
+ */
+export async function loadModelCode({ force = false } = {}) {
   const project = currentGetProject();
   if (!project || !codeEditor) return;
+  const sequence = ++loadSequence;
+  const before = codeEditor.value;
+  const outdated = () => !force && (sequence !== loadSequence || codeDirty || codeEditor.value !== before);
   try {
     const data = await api(`/api/projects/${encodeURIComponent(project)}/code`);
-    if (data.ok) {
-      codeEditor.value = data.code || '';
-      codeDirty = false;
-      updateCodeStats();
-    }
-  } catch {
-    // Non-blocking
+    if (!outdated() && data.ok) showCode(data.code || '');
+  } catch (error) {
+    if (!outdated()) showCode('', error.message);
   }
 }
 
 export async function saveModelCode() {
   const project = currentGetProject();
   if (!project || !codeEditor || !codeDirty) return true;
+  const sent = codeEditor.value;
   saveInFlight = true;
   try {
     const res = await api(`/api/projects/${encodeURIComponent(project)}/code`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code: codeEditor.value }),
+      body: JSON.stringify({ code: sent }),
     });
     if (res.ok) {
-      codeDirty = false;
+      // Anything typed while the request ran is still unsaved.
+      codeDirty = codeEditor.value !== sent;
       updateCodeStats();
       return true;
     }
@@ -230,7 +262,7 @@ export function initEditor({ getProject, viewer, onBuildSuccess, addMessage }) {
   });
 
   codeEditor?.addEventListener('keydown', async event => {
-    if (event.key === 'Tab') {
+    if (event.key === 'Tab' && !codeEditor.readOnly) {
       event.preventDefault();
       const start = codeEditor.selectionStart;
       const end = codeEditor.selectionEnd;
@@ -267,5 +299,11 @@ export function initEditor({ getProject, viewer, onBuildSuccess, addMessage }) {
 
   buildBtn?.addEventListener('click', () => triggerBuild(buildBtn));
   btnCodeBuild?.addEventListener('click', () => triggerBuild(btnCodeBuild));
+
+  window.addEventListener('beforeunload', event => {
+    if (!codeDirty) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
 }
 

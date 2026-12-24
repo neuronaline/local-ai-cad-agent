@@ -9,25 +9,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
-import threading
 import uuid
-from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from agent.io import (
+    append_jsonl,
     atomic_write_bytes,
     atomic_write_json,
     atomic_write_text,
+    parse_jsonl_line,
+    read_jsonl,
     utc_now_iso,
+    write_jsonl,
 )
 from agent.locks import project_model_lock
 
 MODEL_FILENAME = "model.scad"
+_LOG = logging.getLogger(__name__)
+
 SCHEMA_VERSION = 1
 _MAX_SOURCE_BYTES = 2 * 1024 * 1024  # 2 MB
 _REVISION_ID_RE = re.compile(
@@ -44,77 +49,6 @@ _MAX_ERROR_CHARS = 2000
 _DEFAULT_RETENTION = 25
 _BUILDS_LOG_NAME = "builds.jsonl"
 _BUILDS_MAX_BYTES = 2 * 1024 * 1024  # 2 MB append-only log
-
-# Cap the size of the per-project digest cache. The cache keys on
-# ``(st_mtime_ns, st_size)`` so it grows by one entry on every model.scad
-# rewrite; without a cap a long-lived server rewriting the file every
-# few seconds accumulates thousands of dead entries per project. The
-# FIFO window comfortably covers the bursty 4-5 reads that follow a
-# successful build (metrics + preview + reviewer + dispatcher).
-_MAX_DIGEST_ENTRIES_PER_PROJECT = 8
-# Cap the number of projects cached at once. Older projects are evicted
-# FIFO when a new project enters the cache; callers that need a strict
-# content hash fall back to :func:`compute_model_sha256`.
-_MAX_DIGEST_PROJECTS = 256
-_MODEL_DIGEST_CACHE: OrderedDict[str, OrderedDict[tuple[int, int], str | None]] = OrderedDict()
-_MODEL_DIGEST_CACHE_GUARD: threading.Lock = threading.Lock()
-
-
-def cached_model_sha256(project_dir: Path) -> str | None:
-    """Return the SHA-256 of ``<project_dir>/model.scad``, cached by stat.
-
-    Reads the file only when its ``(st_mtime_ns, st_size)`` changes. Returns
-    ``None`` when the file is missing or unreadable. Cache entries are scoped
-    per ``project_dir`` so two projects cannot collide on identical stat
-    tuples.
-
-    The per-project cache is bounded to
-    :data:`_MAX_DIGEST_ENTRIES_PER_PROJECT` (FIFO) and the project-level
-    cache to :data:`_MAX_DIGEST_PROJECTS` (FIFO), so a server that
-    rewrites the same file for hours or cycles through thousands of
-    short-lived projects cannot grow the cache unbounded.
-    """
-    model_path = project_dir / MODEL_FILENAME
-    try:
-        stat = model_path.stat()
-    except OSError:
-        return None
-    key = (stat.st_mtime_ns, stat.st_size)
-    project_key = str(project_dir.resolve())
-    with _MODEL_DIGEST_CACHE_GUARD:
-        project_cache = _MODEL_DIGEST_CACHE.get(project_key)
-        if project_cache is None:
-            project_cache = OrderedDict()
-            _MODEL_DIGEST_CACHE[project_key] = project_cache
-            _MODEL_DIGEST_CACHE.move_to_end(project_key)
-            while len(_MODEL_DIGEST_CACHE) > _MAX_DIGEST_PROJECTS:
-                _MODEL_DIGEST_CACHE.popitem(last=False)
-        cached_value = project_cache.get(key)
-        if cached_value is None and key not in project_cache:
-            cached_value = compute_model_sha256(project_dir)
-            project_cache[key] = cached_value
-            while len(project_cache) > _MAX_DIGEST_ENTRIES_PER_PROJECT:
-                project_cache.popitem(last=False)
-    return cached_value
-
-
-def invalidate_model_digest_cache(project_dir: Path) -> None:
-    """Drop the cached ``model.scad`` digest entries for ``project_dir``.
-
-    Called from the project-delete route so a long-running server does
-    not retain digest entries for projects it has already removed from
-    disk. Safe to call when no entry exists.
-
-    The key matches :func:`cached_model_sha256` exactly (``str(resolve())``)
-    so cache eviction finds entries written by callers that passed an
-    unresolved ``project_dir``. Without ``.resolve()`` a path containing
-    symlinks or ``.``/``..`` components would leak entries because the
-    two functions would hash different strings.
-    """
-    project_key = str(project_dir.resolve())
-    with _MODEL_DIGEST_CACHE_GUARD:
-        _MODEL_DIGEST_CACHE.pop(project_key, None)
-
 
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
@@ -240,7 +174,7 @@ def compute_model_sha256(project_dir: Path) -> str | None:
     """Return the SHA-256 of ``<project_dir>/model.scad`` or ``None`` when absent.
 
     Centralised so the orchestrators (``ImageTool``, ``CadTool``, ``AgentRunner``)
-    and :meth:`RevisionStore.active_model_digest` agree on the exact same
+    and :class:`RevisionStore` agree on the exact same
     digest semantics instead of each re-rolling an ``is_file`` + ``read_bytes``
     + ``OSError`` dance. Normalises text line endings to standard Unix LF (``\n``)
     so CRLF vs LF differences (e.g. from Windows checkouts or edits) compute
@@ -258,6 +192,18 @@ def compute_model_sha256(project_dir: Path) -> str | None:
             return hashlib.sha256(model_path.read_bytes()).hexdigest()
         except OSError:
             return None
+
+
+def read_model_source(project_dir: Path) -> str:
+    """Return the text of model.scad. A file in another encoding is never guessed
+    at, because writing the guess back would destroy the original characters."""
+    try:
+        return (project_dir / MODEL_FILENAME).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        raise RevisionIntegrityError(
+            f"{MODEL_FILENAME} is not valid UTF-8 (byte {error.start}). "
+            "Save it again as UTF-8, or delete it and restore a revision."
+        ) from error
 
 
 def model_is_built(project_dir: Path) -> bool:
@@ -308,8 +254,10 @@ class RevisionStore:
         """Ensure head.json, model.scad, and the active revision are consistent.
 
         Returns the recovery/import revision if one was created, or None if
-        already consistent.  Raises RevisionIntegrityError if model.scad is
-        missing but head exists, or if stored data is malformed.
+        there is nothing to record. A model.scad that is missing although history
+        exists was deleted by the user; the next commit or restore writes it
+        again. Raises RevisionIntegrityError if stored data is malformed or
+        model.scad cannot be read.
         """
         model_path = self.project_dir / MODEL_FILENAME
         model_digest = (
@@ -347,11 +295,9 @@ class RevisionStore:
         if model_digest is not None:
             return self._create_recovery_revision(model_digest, head_revision_id)
 
-        # Head exists but model.scad is missing — integrity error.
-        raise RevisionIntegrityError(
-            "model.scad is missing but head.json references an active revision. "
-            "Use the restore API to recover from a known-good revision."
-        )
+        if model_path.exists():
+            raise RevisionIntegrityError("model.scad cannot be read.")
+        return None
 
     @_synchronized
     def head(self) -> Revision | None:
@@ -403,6 +349,11 @@ class RevisionStore:
                 revisions = revisions[cursor_index + 1 :]
 
         return revisions[:limit]
+
+    @_synchronized
+    def referenced_digests(self) -> set[str]:
+        """Return the model digests of every stored revision."""
+        return {revision.model_sha256 for revision in self._all_revisions()}
 
     def _all_revisions(self) -> list[Revision]:
         """Return every readable revision, newest first, for internal operations.
@@ -516,6 +467,8 @@ class RevisionStore:
         # No-op: identical to active head.
         head = self.head()
         if head is not None and head.model_sha256 == source_digest:
+            if not (self.project_dir / MODEL_FILENAME).is_file():
+                self._atomic_write_text(self.project_dir / MODEL_FILENAME, source)
             return head
 
         # Write blob (content-addressed, deduplicates).
@@ -574,6 +527,8 @@ class RevisionStore:
 
         # No-op: restoring the same source as current head.
         if head is not None and head.model_sha256 == target.model_sha256:
+            if not (self.project_dir / MODEL_FILENAME).is_file():
+                self._atomic_write_text(self.project_dir / MODEL_FILENAME, source)
             return head
 
         revision = Revision(
@@ -643,49 +598,42 @@ class RevisionStore:
 
     @_synchronized
     def build_for(self, revision_id: str) -> BuildRecord | None:
-        """Return the latest build record for a revision, or None if not built.
-
-        Reads the append-only builds.jsonl log in reverse chronological order.
-        """
+        """Return the latest build record for a revision, or None if not built."""
         self._validate_revision_id(revision_id)
         revision = self.get(revision_id)
+        latest: BuildRecord | None = None
+        for build in self._iter_build_records():
+            if build.revision_id != revision_id or build.model_sha256 != revision.model_sha256:
+                continue
+            if latest is None or build.attempted_at > latest.attempted_at:
+                latest = build
+        return latest
+
+    def _iter_build_records(self) -> Iterator[BuildRecord]:
+        """Yield the valid records of ``builds.jsonl`` in file order.
+
+        A damaged line is skipped, so that it cannot block the revision list or
+        saving. It stays in the file.
+        """
         try:
             log_path = self._builds_log_path()
         except OSError:
-            return None
+            return
         if not log_path.is_file():
-            return None
-        latest: BuildRecord | None = None
-        with log_path.open("r", encoding="utf-8") as log:
-            for line in log:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError as error:
-                    raise RevisionIntegrityError(
-                        f"Build log is malformed: {error}"
-                    ) from error
-                if not isinstance(item, dict):
-                    continue
-                if item.get("revision_id") != revision_id:
-                    continue
-                try:
-                    build = BuildRecord.from_dict(item)
-                except (KeyError, TypeError) as error:
-                    raise RevisionIntegrityError(
-                        f"Build record for {revision_id} is malformed."
-                    ) from error
-                if build.model_sha256 != revision.model_sha256:
-                    continue
-                if latest is None or build.attempted_at > latest.attempted_at:
-                    latest = build
-        if latest is not None and latest.status not in {"succeeded", "failed"}:
-            raise RevisionIntegrityError(
-                f"Build record for {revision_id} has an invalid status."
-            )
-        return latest
+            return
+        skipped = 0
+        for line in read_jsonl(log_path):
+            try:
+                build = BuildRecord.from_dict(parse_jsonl_line(line))
+            except (KeyError, TypeError):
+                skipped += 1
+                continue
+            if build.status not in {"succeeded", "failed"}:
+                skipped += 1
+                continue
+            yield build
+        if skipped:
+            _LOG.warning("Skipped %d damaged line(s) in %s.", skipped, log_path)
 
     def _append_build(self, build: BuildRecord) -> None:
         """Append a build record to the per-project builds.jsonl log.
@@ -694,10 +642,7 @@ class RevisionStore:
         log stays bounded without per-record files.
         """
         log_path = self._builds_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(build.to_dict(), ensure_ascii=False)
-        with log_path.open("a", encoding="utf-8") as log:
-            log.write(payload + "\n")
+        append_jsonl(log_path, build.to_dict())
         self._trim_builds_log(log_path)
 
     def _builds_log_path(self) -> Path:
@@ -719,17 +664,13 @@ class RevisionStore:
         if size <= _BUILDS_MAX_BYTES:
             return
         try:
-            text = log_path.read_text(encoding="utf-8")
+            lines = read_jsonl(log_path)
         except OSError:
             return
-        # ``splitlines()`` drops trailing empty entries (e.g. a final "\n")
-        # and matches the writer's "+1 for the newline" accounting closely
-        # enough that a single linear walk keeps us under the cap.
-        lines = [line for line in text.splitlines() if line]
         if not lines:
             return
-        # Per-line UTF-8 byte length + 1 for the trailing "\n".
-        sizes = [len(line.encode("utf-8")) + 1 for line in lines]
+        # Per-line byte length + 1 for the trailing "\n".
+        sizes = [len(line) + 1 for line in lines]
         # Walk from the oldest entry forward, dropping leading bytes until
         # the remaining tail fits. Total work is O(N) and we never
         # recompute the partial sum inside a loop.
@@ -747,7 +688,7 @@ class RevisionStore:
         kept = lines[cutoff:]
         if not kept:
             return
-        atomic_write_text(log_path, "\n".join(kept) + "\n")
+        write_jsonl(log_path, kept)
 
     def _latest_builds_by_revision(self) -> dict[str, BuildRecord]:
         """Return ``{revision_id: latest BuildRecord}`` in one linear pass.
@@ -762,55 +703,16 @@ class RevisionStore:
         exactly once and returns the same latest-build map so the callers
         run in ``O(N + M)``.
 
-        Records with a malformed ``status`` field are skipped rather than
-        raised on. ``build_for`` only raises when the *latest* record per
-        revision has an invalid status, so a corrupted older build should
-        not invalidate the entire ``last_known_good`` lookup; the bad
-        record stays visible in ``builds.jsonl`` for an operator to find.
-
         The result reflects the log as of the call: callers must hold
         the project model lock (the existing ``@_synchronized`` decorator on every
         public entry point ensures this) so no concurrent append can
         race the read.
         """
-        try:
-            log_path = self._builds_log_path()
-        except OSError:
-            return {}
-        if not log_path.is_file():
-            return {}
         latest: dict[str, BuildRecord] = {}
-        with log_path.open("r", encoding="utf-8") as log:
-            for line in log:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError as error:
-                    raise RevisionIntegrityError(
-                        f"Build log is malformed: {error}"
-                    ) from error
-                if not isinstance(item, dict):
-                    continue
-                revision_id = item.get("revision_id")
-                if not isinstance(revision_id, str):
-                    continue
-                try:
-                    build = BuildRecord.from_dict(item)
-                except (KeyError, TypeError) as error:
-                    raise RevisionIntegrityError(
-                        f"Build record for {revision_id} is malformed."
-                    ) from error
-                # Match ``build_for``'s contract: skip malformed status
-                # records instead of aborting the whole lookup. The
-                # record is still on disk for diagnostics; it just does
-                # not influence ``last_known_good``.
-                if build.status not in {"succeeded", "failed"}:
-                    continue
-                existing = latest.get(revision_id)
-                if existing is None or build.attempted_at > existing.attempted_at:
-                    latest[revision_id] = build
+        for build in self._iter_build_records():
+            existing = latest.get(build.revision_id)
+            if existing is None or build.attempted_at > existing.attempted_at:
+                latest[build.revision_id] = build
         return latest
 
     @_synchronized
@@ -886,17 +788,6 @@ class RevisionStore:
         self._remove_build_records(pruneable_ids)
         return len(pruneable)
 
-    def active_model_digest(self) -> str | None:
-        """Return the SHA-256 of the active model.scad, or None if absent.
-
-        Thin wrapper over :func:`cached_model_sha256` (the stat-cached
-        digest helper) so callers that already hold a :class:`RevisionStore`
-        do not need to repeat the project_dir plumbing. The cache covers
-        both the read endpoints and this accessor, so the digest is
-        computed at most once per content revision for the whole process.
-        """
-        return cached_model_sha256(self.project_dir)
-
     # ------------------------------------------------------------------ #
     #  Private helpers
     # ------------------------------------------------------------------ #
@@ -906,22 +797,10 @@ class RevisionStore:
         if not _REVISION_ID_RE.fullmatch(revision_id):
             raise ValueError("Invalid revision ID format.")
 
-    def _delete_revision(self, revision: Revision) -> None:
-        """Remove a revision manifest and its build record, but not the blob.
-
-        Blobs are content-addressed and may be shared by other revisions
-        or restores. They are cleaned up separately via garbage collection.
-        """
-        manifest = self._revisions_dir / f"{revision.id}.json"
-        manifest.unlink(missing_ok=True)
-        self._remove_build_records(revision.id)
-
-    def _remove_build_records(self, revision_ids: str | set[str]) -> None:
+    def _remove_build_records(self, revision_ids: set[str]) -> None:
         """Rewrite ``builds.jsonl``, dropping every entry for the given ids.
 
-        Accepts either a single ``revision_id`` (legacy callers) or a
-        ``set`` of ids (the prune path). For the bulk path the file is
-        read and rewritten exactly once instead of once per id, cutting
+        The file is read and rewritten exactly once instead of once per id, cutting
         the I/O cost from ``O(N * M)`` to ``O(N + M)`` where ``N`` is the
         number of revisions and ``M`` is the size of ``builds.jsonl``
        .
@@ -930,12 +809,9 @@ class RevisionStore:
         filter, ``prune`` would leave orphaned build records that no future
         ``build_for`` lookup can match.
         """
-        if isinstance(revision_ids, str):
-            exclude_ids = {revision_ids}
-        else:
-            exclude_ids = set(revision_ids)
-            if not exclude_ids:
-                return
+        exclude_ids = set(revision_ids)
+        if not exclude_ids:
+            return
         try:
             log_path = self._builds_log_path()
         except OSError:
@@ -943,32 +819,20 @@ class RevisionStore:
         if not log_path.is_file():
             return
         try:
-            raw = log_path.read_text(encoding="utf-8")
+            lines = read_jsonl(log_path)
         except OSError:
             return
-        kept: list[str] = []
-        removed = False
-        for line in raw.splitlines(keepends=False):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                item = json.loads(stripped)
-            except json.JSONDecodeError:
+        kept: list[bytes] = []
+        for line in lines:
+            item = parse_jsonl_line(line)
+            if not (isinstance(item, dict) and item.get("revision_id") in exclude_ids):
                 kept.append(line)
-                continue
-            if isinstance(item, dict) and item.get("revision_id") in exclude_ids:
-                removed = True
-                continue
-            kept.append(line)
-        if not removed:
-            return
-        payload = "\n".join(kept) + ("\n" if kept else "")
-        atomic_write_text(log_path, payload)
+        if len(kept) < len(lines):
+            write_jsonl(log_path, kept)
 
     def _verify_active_model(self, revision: Revision) -> None:
         """Confirm the active model.scad digest matches the revision."""
-        model_digest = self.active_model_digest()
+        model_digest = compute_model_sha256(self.project_dir)
         if model_digest != revision.model_sha256:
             raise RevisionIntegrityError(
                 "Cannot record build: active model.scad digest does not match "
@@ -977,7 +841,7 @@ class RevisionStore:
 
     def _adopt_existing_model(self, model_digest: str) -> Revision:
         """Create an import revision for an existing model.scad without history."""
-        source = (self.project_dir / MODEL_FILENAME).read_text(encoding="utf-8")
+        source = read_model_source(self.project_dir)
         revision = Revision(
             id=str(uuid.uuid4()),
             parent_id=None,
@@ -1024,7 +888,7 @@ class RevisionStore:
         self, model_digest: str, parent_id: str
     ) -> Revision:
         """Create a recovery revision when model.scad doesn't match head."""
-        source = (self.project_dir / MODEL_FILENAME).read_text(encoding="utf-8")
+        source = read_model_source(self.project_dir)
         revision = Revision(
             id=str(uuid.uuid4()),
             parent_id=parent_id,

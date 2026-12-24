@@ -14,6 +14,8 @@ import json
 import logging
 import re
 import shutil
+import socket
+import ssl
 import threading
 import time
 import traceback
@@ -26,6 +28,8 @@ from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from agent.activity_log import ActivityLogger, get_logger
 from agent.activity_log import is_enabled as activity_logging_enabled
@@ -44,7 +48,9 @@ from agent.images import as_chat_image
 from agent.io import atomic_write_json
 from agent.llm_base import (
     CompletionTruncatedError,
+    LLMHTTPError,
     RequestCancelled,
+    UpstreamModerationError,
     create_llm_client,
     ensure_closed_code_fences,
     extract_text_tool_calls,
@@ -55,11 +61,10 @@ from agent.llm_base import (
 )
 from agent.locks import project_history_lock
 from agent.print_advisor import (
+    PROFILE_KEYS,
     THREE_MF_COMMAND_MARKER,
+    build_print_profile,
     extract_json_block,
-    parse_nozzle_spec,
-    sanitize_print_profile,
-    validate_profile_universal,
 )
 from agent.prompt import (
     NUDGE_3MF_MISSING_JSON,
@@ -70,7 +75,6 @@ from agent.prompt import (
     NUDGE_TRUNCATED_REASONING_3MF,
     NUDGE_TRUNCATED_REASONING_PENDING_CAD,
     NUDGE_TRUNCATED_REASONING_READY,
-    format_3mf_validation_failed_nudge,
     format_budget_warning_nudge,
     format_calculation_limit_nudge,
     format_external_model_edit_nudge,
@@ -80,6 +84,7 @@ from agent.prompt import (
     format_unverified_model_nudge,
     get_system_prompt,
 )
+from agent.providers import PROVIDERS, find_provider
 from agent.reflection import (
     MalfunctionStore,
     ReflectionParseResult,
@@ -93,13 +98,14 @@ from agent.revisions import (
     RevisionStore,
     compute_model_sha256,
     model_is_built,
+    read_model_source,
 )
+from agent.sandbox import SandboxUnavailableError
 from agent.settings import (
     Settings,
     canonical_provider,
     with_model_selection,
     with_reasoning_effort,
-    with_user_preferences,
 )
 from agent.spending import SpendingStore
 from agent.tool_schemas import TOOL_SCHEMAS
@@ -288,8 +294,6 @@ class _RunState:
     cad_fix_required: bool = True
     any_tool_used: bool = False
     model_mutated: bool = False
-    nudged_cad: bool = False
-    nudged_final_verification: bool = False
     cad_nudge_count: int = 0
     verification_nudge_count: int = 0
     build_failure_count: int = 0
@@ -305,6 +309,8 @@ class _RunState:
     run_reasonings: list[str] = field(default_factory=list)
     current_content: str = ""
     current_reasoning: str = ""
+    # Whether the streamed output of the current iteration is already stored.
+    turn_persisted: bool = False
     start_perf_time: float = 0.0
     truncation_continuations: int = 0
     total_truncation_continuations: int = 0
@@ -353,6 +359,8 @@ class _ProjectRunSession:
     run_complete: threading.Event
     active_tools: ProjectTools | None = None
     active_client: Any | None = None
+    message_id: str = ""
+    sender: str = ""  # client_id of the tab that started the run
 
 
 class AgentRunner:
@@ -410,6 +418,13 @@ class AgentRunner:
             sess = self._sessions.get(project)
             return sess.run_id if sess else None
 
+    def active_message_id(self, project: str) -> str:
+        """Return the ID of the user message the project's run works on, or ``""``."""
+        with self._lock:
+            self._reap_locked()
+            sess = self._sessions.get(project)
+            return sess.message_id if sess else ""
+
     def at_capacity(self) -> bool:
         with self._lock:
             return self._at_capacity_locked()
@@ -445,24 +460,6 @@ class AgentRunner:
         with self._lock:
             self.settings = with_model_selection(self.settings, model_key)
 
-    def set_user_preferences(
-        self,
-        *,
-        printer: str | None = None,
-        nozzle: str | None = None,
-        filament: str | None = None,
-        additional_info: str | None = None,
-    ) -> None:
-        """Update hardware preferences dynamically for future runs."""
-        with self._lock:
-            self.settings = with_user_preferences(
-                self.settings,
-                printer=printer,
-                nozzle=nozzle,
-                filament=filament,
-                additional_info=additional_info,
-            )
-
     # ------------------------------------------------------------------ lifecycle
 
     def start(
@@ -473,6 +470,8 @@ class AgentRunner:
         *,
         reasoning_effort: str | None = None,
         model_key: str | None = None,
+        message_id: str = "",
+        sender: str = "",
     ) -> bool:
         """Validate inputs, take ownership, then spawn the worker thread.
 
@@ -496,31 +495,56 @@ class AgentRunner:
                 run_id,
                 reasoning_effort=reasoning_effort,
                 model_key=model_key,
+                message_id=message_id or uuid.uuid4().hex,
+                sender=sender,
             )
 
     def start_retry(
         self,
         project: str,
-        message: str = "",
         *,
+        message_id: str = "",
+        user_index: int | None = None,
+        on_rewound: Callable[[dict[str, Any]], None] | None = None,
         reasoning_effort: str | None = None,
         model_key: str | None = None,
+        sender: str = "",
     ) -> bool:
-        """Retry the last turn for a project without re-appending the user prompt."""
+        """Rewind to one user turn and run it again without re-appending it.
+
+        The rewind happens after the capacity checks and under the lock that
+        starts the run, so a rejected retry leaves the log untouched.
+        ``on_rewound`` receives the turn before the run starts. Raises
+        :class:`LookupError` when the turn is not in the conversation.
+        """
         if self.waiting_question(project):
             return False
+        project_dir = self.settings.workspace_root / project
         with self._lock:
+            self._reap_locked()
             if project in self._sessions or self._at_capacity_locked():
                 return False
-            run_id = uuid.uuid4().hex
+            before = ConversationStore.load(project_dir)
+            turn = ConversationStore.rewind_to_user_message(
+                project_dir, message_id=message_id, user_index=user_index
+            )
+            if turn is None:
+                raise LookupError("This message is no longer in the conversation. Reload the page.")
+            after = ConversationStore.load(project_dir)
+            if self.history_has_model_mutation(before[len(after):]):
+                self.invalidate_last_model_sha(project_dir)
+            if on_rewound is not None:
+                on_rewound(turn)
             return self._start_locked(
                 project,
-                message,
+                ConversationStore.message_text(turn),
                 [],
-                run_id,
+                uuid.uuid4().hex,
                 is_retry=True,
                 reasoning_effort=reasoning_effort,
                 model_key=model_key,
+                message_id=str(turn.get("id") or ""),
+                sender=sender,
             )
 
     def _start_locked(
@@ -533,13 +557,18 @@ class AgentRunner:
         is_retry: bool = False,
         reasoning_effort: str | None = None,
         model_key: str | None = None,
+        message_id: str = "",
+        sender: str = "",
     ) -> bool:
         if project in self._sessions:
             return False
         stop_event = threading.Event()
         thread = threading.Thread(
             target=self._run,
-            args=(project, message, image_paths, run_id, is_retry, reasoning_effort, model_key, stop_event),
+            args=(
+                project, message, image_paths, run_id, is_retry, reasoning_effort, model_key,
+                stop_event, message_id,
+            ),
             daemon=True,
         )
         self._sessions[project] = _ProjectRunSession(
@@ -548,6 +577,8 @@ class AgentRunner:
             thread=thread,
             stop_event=stop_event,
             run_complete=threading.Event(),
+            message_id=message_id,
+            sender=sender,
         )
         thread.start()
         return True
@@ -619,18 +650,20 @@ class AgentRunner:
         *,
         model_key: str | None = None,
         reasoning_effort: str | None = None,
-    ) -> str | None:
+        on_stored: Callable[[str, str], None] | None = None,
+    ) -> bool:
         """Resume a parked run with the user's answer.
 
-        Returns the formatted answer persisted as the new user turn, or
-        ``None`` when no valid question is pending. Without an explicit
+        The formatted answer is persisted as a new user turn. ``on_stored``
+        receives its text and message ID before the run starts. Returns
+        ``False`` when no valid question is pending. Without an explicit
         ``model_key`` / ``reasoning_effort`` the run resumes with the
         selection the parked run used (persisted by ``_park_for_question``).
         """
         state = self._agent_state(project)
         question = state.get("waiting_question")
         if not isinstance(question, dict) or not self._validate_answer(question, answer):
-            return None
+            return False
         if not model_key:
             model_key = state.get("model_key") or None
         if reasoning_effort is None:
@@ -647,7 +680,7 @@ class AgentRunner:
         with self._lock:
             self._reap_locked()
             if self._at_capacity_locked() or project in self._sessions:
-                return None
+                return False
             # Persist any pending external-edit / preference deltas and the user
             # answer BEFORE starting the new thread so ``_context()`` reads them
             # in canonical order (and a subsequent retry rewind preserves deltas).
@@ -660,7 +693,10 @@ class AgentRunner:
             delta_note = self._consume_turn_deltas(project_dir, current_prefs)
             if delta_note:
                 self._append_message(project_dir, _synthetic_user(delta_note))
-            self._append_message(project_dir, {"role": "user", "content": formatted})
+            message_id = uuid.uuid4().hex
+            self._append_message(project_dir, {"role": "user", "id": message_id, "content": formatted})
+            if on_stored is not None:
+                on_stored(formatted, message_id)
             if not self._start_locked(
                 project,
                 formatted,
@@ -668,11 +704,12 @@ class AgentRunner:
                 uuid.uuid4().hex,
                 reasoning_effort=reasoning_effort,
                 model_key=model_key,
+                message_id=message_id,
             ):
-                return None
+                return False
             self._waiting_questions.pop(project, None)
             (project_dir / ".agent_state.json").unlink(missing_ok=True)
-            return formatted
+            return True
 
     def stop(self, project: str | None = None) -> list[str]:
         """Stop agent work and clear pending state for one or all projects."""
@@ -734,6 +771,7 @@ class AgentRunner:
         reasoning_effort: str | None = None,
         model_key: str | None = None,
         stop_event: threading.Event | None = None,
+        message_id: str = "",
     ) -> None:
         """Lifecycle wrapper: init, dispatch turns, terminal cleanup.
 
@@ -760,6 +798,7 @@ class AgentRunner:
                 reasoning_effort=reasoning_effort,
                 model_key=model_key,
                 stop_event=stop_event,
+                message_id=message_id,
             )
             activity_logger = state.activity_logger
             # Bound once: the publisher reads ``current_message_id`` lazily
@@ -776,6 +815,7 @@ class AgentRunner:
                 state.current_message_id = uuid.uuid4().hex
                 state.current_content = ""
                 state.current_reasoning = ""
+                state.turn_persisted = False
                 state.stream_filter.reset()
                 state.pending_reflection = None
                 state.last_turn_was_continuation = False
@@ -798,7 +838,7 @@ class AgentRunner:
         except RequestCancelled:
             self._handle_request_cancelled(state)
         except Exception as error:  # noqa: BLE001 - Surface all failures to the local UI.
-            self._handle_unexpected_error(error, project, state, stop_event)
+            self._handle_unexpected_error(error, project, state, stop_event, run_id=run_id)
         finally:
             self._finalize_run(project, state, activity_logger, run_id)
 
@@ -816,6 +856,7 @@ class AgentRunner:
         reasoning_effort: str | None = None,
         model_key: str | None = None,
         stop_event: threading.Event | None = None,
+        message_id: str = "",
     ) -> _RunState:
         """Build tools/client, log ``run_start``, return the run state.
 
@@ -841,6 +882,16 @@ class AgentRunner:
                 "model_key": effective_settings.active_model_key,
                 "reasoning_effort": effective_settings.reasoning_effort,
             },
+        )
+        # This stores the user's message. It comes first, so that a failing tool or
+        # client constructor cannot lose it and Retry finds the right turn.
+        messages = self._context(
+            project_dir,
+            message,
+            image_paths,
+            is_retry=is_retry,
+            settings=effective_settings,
+            message_id=message_id,
         )
         tools = ProjectTools(
             project_dir, self.publish, effective_settings, eff_stop
@@ -868,13 +919,6 @@ class AgentRunner:
             if session is not None and session.run_id == run_id:
                 session.active_tools = tools
                 session.active_client = client
-        messages = self._context(
-            project_dir,
-            message,
-            image_paths,
-            is_retry=is_retry,
-            settings=effective_settings,
-        )
         activity_logger: ActivityLogger | None = None
         if activity_logging_enabled(effective_settings):
             activity_logger = get_logger(
@@ -999,6 +1043,12 @@ class AgentRunner:
                         run_id=run_id,
                     )
                 return
+            elif event_type == "fallback":
+                notice = {"project": project, "run_id": run_id, "message": event_payload["message"]}
+                publish("llm_fallback", notice)
+                if log is not None:
+                    log("llm_fallback", notice, run_id=run_id)
+                return
             else:
                 sse_name = f"agent_{event_type}_delta"
             publish(
@@ -1038,24 +1088,15 @@ class AgentRunner:
         try:
             response = state.client.chat(state.messages, active_tools)
         except CompletionTruncatedError as trunc_err:
+            self._accumulate_state_usage(state, trunc_err.usage)
+            self._publish_usage(state.project, trunc_err.usage, state=state)
             has_partial = bool(
                 trunc_err.reasoning_text
                 or trunc_err.partial_content
                 or trunc_err.partial_tool_calls
             )
-            if (
-                state.truncation_continuations < 3
-                and state.total_truncation_continuations < _MAX_TOTAL_TRUNCATION_CONTINUATIONS
-                and has_partial
-                and not state.stop_event.is_set()
-            ):
+            if has_partial and self._may_continue(state):
                 state.total_turns += 1
-                state.truncation_continuations += 1
-                state.total_truncation_continuations += 1
-                state.last_turn_was_continuation = True
-                usage = trunc_err.usage or getattr(state.client, "last_usage", None)
-                self._accumulate_state_usage(state, usage)
-                self._publish_usage(state.project, usage, state=state)
                 raw_partial = trunc_err.partial_content or ""
                 cleaned_partial, extra_tcs = extract_text_tool_calls(raw_partial)
                 cleaned_partial = extract_reflection_blocks(cleaned_partial).clean_text
@@ -1109,25 +1150,10 @@ class AgentRunner:
                 )
                 if stored_reasoning:
                     partial_msg["reasoning"] = stored_reasoning
-                self.publish(
-                    "agent_stream_end",
-                    {
-                        "project": state.project,
-                        "run_id": state.run_id,
-                        "message_id": state.current_message_id,
-                        "message": published_text,
-                        "reasoning": published_reasoning,
-                        "has_tools": False,
-                        "intermediate": has_real_prose,
-                        "continuing": not has_real_prose,
-                    },
-                )
                 if has_real_prose:
                     state.run_reasonings.clear()
                 else:
                     partial_msg["synthetic"] = True
-                state.messages.append(partial_msg)
-                ConversationStore.append(state.project_dir, partial_msg)
                 if state.export_3mf:
                     nudge_text = NUDGE_TRUNCATED_REASONING_3MF
                 elif truncated_tools:
@@ -1139,31 +1165,25 @@ class AgentRunner:
                         if cad_pending
                         else NUDGE_TRUNCATED_REASONING_READY
                     )
-                continuation_nudge = _synthetic_user(nudge_text, continuation=True)
-                state.messages.append(continuation_nudge)
-                ConversationStore.append(state.project_dir, continuation_nudge)
-                self.publish(
-                    "agent_status",
-                    {
+                return self._continue_turn(
+                    state,
+                    partial_msg,
+                    stream_end={
                         "project": state.project,
                         "run_id": state.run_id,
-                        "status": "started",
-                        "message": "Continuing generation after token limit...",
+                        "message_id": state.current_message_id,
+                        "message": published_text,
+                        "reasoning": published_reasoning,
+                        "has_tools": False,
+                        "intermediate": has_real_prose,
+                        "continuing": not has_real_prose,
                     },
+                    nudge_text=nudge_text,
+                    status_text="Continuing generation after token limit...",
+                    log_fields={"truncated": True},
                 )
-                if state.activity_logger is not None:
-                    state.activity_logger.log(
-                        "assistant_turn",
-                        {
-                            "project": state.project,
-                            "turn": state.total_turns,
-                            "message": partial_msg,
-                            "truncated": True,
-                        },
-                        run_id=state.run_id,
-                    )
-                return _TurnOutcome.CONTINUE
-            raise
+            # Without a fallback this raises the truncation error.
+            response = state.client.answer_with_fallback(state.messages, active_tools, trunc_err)
         if state.stop_event.is_set():
             raise RequestCancelled("Task stopped by the user.")
         flushed_tail = state.stream_filter.flush()
@@ -1228,27 +1248,17 @@ class AgentRunner:
         else:
             assistant_message.pop("tool_calls", None)
             if not raw_content and turn_reasoning and not parsed_reflection.had_tags:
-                can_continue = (
-                    state.truncation_continuations < 3
-                    and state.total_truncation_continuations < _MAX_TOTAL_TRUNCATION_CONTINUATIONS
-                    and not state.stop_event.is_set()
-                )
-                self.publish(
-                    "agent_stream_end",
-                    {
-                        "project": state.project,
-                        "run_id": state.run_id,
-                        "message_id": state.current_message_id,
-                        "message": "",
-                        "reasoning": turn_reasoning,
-                        "has_tools": False,
-                        "continuing": can_continue,
-                    },
-                )
+                can_continue = self._may_continue(state)
+                stream_end = {
+                    "project": state.project,
+                    "run_id": state.run_id,
+                    "message_id": state.current_message_id,
+                    "message": "",
+                    "reasoning": turn_reasoning,
+                    "has_tools": False,
+                    "continuing": can_continue,
+                }
                 if can_continue:
-                    state.truncation_continuations += 1
-                    state.total_truncation_continuations += 1
-                    state.last_turn_was_continuation = True
                     bounded_turn_r = _bound_reasoning(turn_reasoning, 4000)
                     if (
                         not state.run_reasonings
@@ -1259,11 +1269,6 @@ class AgentRunner:
                         assistant_message["reasoning"] = bounded_turn_r
                     assistant_message["content"] = ""
                     assistant_message["synthetic"] = True
-                    self._append_message(
-                        state.project_dir,
-                        assistant_message,
-                    )
-                    state.messages.append(assistant_message)
                     if state.export_3mf:
                         nudge_text = NUDGE_REASONING_ONLY_3MF
                     else:
@@ -1273,33 +1278,15 @@ class AgentRunner:
                             if cad_pending
                             else NUDGE_REASONING_ONLY_READY
                         )
-                    continuation_nudge = _synthetic_user(
-                        nudge_text,
-                        continuation=True,
+                    return self._continue_turn(
+                        state,
+                        assistant_message,
+                        stream_end=stream_end,
+                        nudge_text=nudge_text,
+                        status_text="Continuing after reasoning...",
+                        log_fields={"reasoning_only": True},
                     )
-                    state.messages.append(continuation_nudge)
-                    self._append_message(state.project_dir, continuation_nudge)
-                    self.publish(
-                        "agent_status",
-                        {
-                            "project": state.project,
-                            "run_id": state.run_id,
-                            "status": "started",
-                            "message": "Continuing after reasoning...",
-                        },
-                    )
-                    if state.activity_logger is not None:
-                        state.activity_logger.log(
-                            "assistant_turn",
-                            {
-                                "project": state.project,
-                                "turn": state.total_turns,
-                                "message": assistant_message,
-                                "reasoning_only": True,
-                            },
-                            run_id=state.run_id,
-                        )
-                    return _TurnOutcome.CONTINUE
+                self.publish("agent_stream_end", stream_end)
                 self.publish(
                     "agent_error",
                     {
@@ -1324,6 +1311,59 @@ class AgentRunner:
         state.any_tool_used = True
         return self._handle_tool_calls(state, tool_calls)
 
+    @staticmethod
+    def _may_continue(state: _RunState) -> bool:
+        """Whether an unfinished answer may still be continued."""
+        return (
+            state.truncation_continuations < 3
+            and state.total_truncation_continuations < _MAX_TOTAL_TRUNCATION_CONTINUATIONS
+            and not state.stop_event.is_set()
+        )
+
+    def _continue_turn(
+        self,
+        state: _RunState,
+        message: dict[str, Any],
+        *,
+        stream_end: dict[str, Any],
+        nudge_text: str,
+        status_text: str,
+        log_fields: dict[str, Any],
+    ) -> _TurnOutcome:
+        """Store an unfinished answer and remind the model to go on."""
+        state.truncation_continuations += 1
+        state.total_truncation_continuations += 1
+        state.last_turn_was_continuation = True
+        # Stored before published: a page that loads now already has the message.
+        self._append_message(state.project_dir, message)
+        state.messages.append(message)
+        state.turn_persisted = True
+        self.publish("agent_stream_end", stream_end)
+        nudge = _synthetic_user(nudge_text, continuation=True)
+        state.messages.append(nudge)
+        self._append_message(state.project_dir, nudge)
+        self.publish(
+            "agent_status",
+            {
+                "project": state.project,
+                "run_id": state.run_id,
+                "status": "started",
+                "message": status_text,
+            },
+        )
+        if state.activity_logger is not None:
+            state.activity_logger.log(
+                "assistant_turn",
+                {
+                    "project": state.project,
+                    "turn": state.total_turns,
+                    "message": message,
+                    **log_fields,
+                },
+                run_id=state.run_id,
+            )
+        return _TurnOutcome.CONTINUE
+
     def _should_nudge_incomplete_turn(
         self, state: _RunState, assistant_message: dict[str, Any] | None = None
     ) -> bool:
@@ -1332,20 +1372,7 @@ class AgentRunner:
             if state.export_3mf_retries >= 1:
                 return False
             content = (assistant_message.get("content") if assistant_message else "") or ""
-            json_block = extract_json_block(content)
-            if not json_block or not isinstance(json_block, dict):
-                return True
-            eff_settings = state.settings or self.settings
-            user_printer = (getattr(eff_settings, "user_printer", "") or "").strip()
-            user_nozzle = (getattr(eff_settings, "user_nozzle", "") or "").strip()
-            nozzle_dia = parse_nozzle_spec(user_nozzle)["diameter_mm"]
-            profile = sanitize_print_profile(
-                json_block,
-                nozzle_diameter_mm=nozzle_dia,
-                user_printer=user_printer,
-            )
-            val_err = validate_profile_universal(profile, state.project_dir)
-            return bool(val_err)
+            return self._print_profile(state, content) is None
         if not state.model_mutated:
             return False
         if not state.preview_id:
@@ -1397,6 +1424,7 @@ class AgentRunner:
                     if combined_reasoning and combined_reasoning.strip() != raw_text:
                         published_reasoning = combined_reasoning
                         assistant_message["reasoning"] = _bound_reasoning(combined_reasoning, 12000)
+                self._append_message(state.project_dir, assistant_message)
                 self.publish(
                     "agent_stream_end",
                     {
@@ -1410,9 +1438,12 @@ class AgentRunner:
                         "continuing": False,
                     },
                 )
-                self._append_message(state.project_dir, assistant_message)
                 state.run_reasonings.clear()
             else:
+                self._append_message(
+                    state.project_dir,
+                    {**assistant_message, "synthetic": True},
+                )
                 self.publish(
                     "agent_stream_end",
                     {
@@ -1425,10 +1456,6 @@ class AgentRunner:
                         "continuing": True,
                     },
                 )
-                self._append_message(
-                    state.project_dir,
-                    {**assistant_message, "synthetic": True},
-                )
         else:
             published_reasoning = reasoning
             if state.run_reasonings:
@@ -1438,6 +1465,10 @@ class AgentRunner:
                     published_reasoning = combined_reasoning
                     if not has_tools:
                         assistant_message["reasoning"] = _bound_reasoning(combined_reasoning, 12000)
+            # Stored before published: a page that loads now already has the message.
+            # Keep on-disk conversation.jsonl identical to in-memory state.messages:
+            # never overwrite a tool-call turn's reasoning with concatenated prior turns.
+            self._append_message(state.project_dir, assistant_message)
             self.publish(
                 "agent_stream_end",
                 {
@@ -1449,12 +1480,10 @@ class AgentRunner:
                     "has_tools": has_tools,
                 },
             )
-            # Keep on-disk conversation.jsonl identical to in-memory state.messages:
-            # never overwrite a tool-call turn's reasoning with concatenated prior turns.
-            self._append_message(state.project_dir, assistant_message)
             if has_tools:
                 state.run_reasonings.clear()
         state.messages.append(assistant_message)
+        state.turn_persisted = True
         if state.activity_logger is not None:
             state.activity_logger.log(
                 "assistant_turn",
@@ -1497,7 +1526,6 @@ class AgentRunner:
                 return _TurnOutcome.DRAWING_NOT_CREATED
             if state.model_mutated:
                 if state.cad_nudge_count < 2:
-                    state.nudged_cad = True
                     state.cad_nudge_count += 1
                     state.last_turn_was_continuation = True
                     reminder = _synthetic_user(
@@ -1531,7 +1559,6 @@ class AgentRunner:
             return _TurnOutcome.COMPLETED
         if state.model_mutated and state.cad_fix_required:
             if state.verification_nudge_count < 2:
-                state.nudged_final_verification = True
                 state.verification_nudge_count += 1
                 state.last_turn_was_continuation = True
                 reminder = _synthetic_user(NUDGE_CAD_FIX_REQUIRED)
@@ -1672,12 +1699,22 @@ class AgentRunner:
             except Exception as exc:  # noqa: BLE001 - Reflection persistence must not fail runs.
                 _LOG.warning("Failed to persist malfunction_at_work report: %s", exc)
 
+    def _print_profile(self, state: _RunState, content: str) -> dict[str, Any] | None:
+        """Full print profile from the model's reply, or ``None`` if it names no known material."""
+        settings = state.settings or self.settings
+        return build_print_profile(
+            extract_json_block(content),
+            printer=(getattr(settings, "user_printer", "") or "").strip(),
+            nozzle=(getattr(settings, "user_nozzle", "") or "").strip(),
+            filament=(getattr(settings, "user_filament", "") or "").strip(),
+        )
+
     def _finalize_3mf_export(
         self, state: _RunState, content: str, full_reasoning: str
     ) -> _TurnOutcome:
-        """Process and validate 3MF slicer profile from the model's text response."""
-        json_block = extract_json_block(content)
-        if not json_block or not isinstance(json_block, dict):
+        """Turn the model's print settings into a 3MF file."""
+        profile = self._print_profile(state, content)
+        if profile is None:
             if state.export_3mf_retries < 1:
                 state.export_3mf_retries += 1
                 state.last_turn_was_continuation = True
@@ -1696,41 +1733,12 @@ class AgentRunner:
             self._publish_terminal_failure(state.project, run_id=state.run_id)
             return _TurnOutcome.DRAWING_NOT_CREATED
 
-        eff_settings = state.settings or self.settings
-        user_printer = (getattr(eff_settings, "user_printer", "") or "").strip()
-        user_nozzle = (getattr(eff_settings, "user_nozzle", "") or "").strip()
-        nozzle_dia = parse_nozzle_spec(user_nozzle)["diameter_mm"]
-
-        profile = sanitize_print_profile(
-            json_block,
-            nozzle_diameter_mm=nozzle_dia,
-            user_printer=user_printer,
-        )
-        val_err = validate_profile_universal(profile, state.project_dir)
-        if val_err:
-            if state.export_3mf_retries < 1:
-                state.export_3mf_retries += 1
-                state.last_turn_was_continuation = True
-                reminder = _synthetic_user(format_3mf_validation_failed_nudge(val_err))
-                state.messages.append(reminder)
-                self._append_message(state.project_dir, reminder)
-                return _TurnOutcome.CONTINUE
-            self.publish(
-                "agent_error",
-                {
-                    "project": state.project,
-                    "run_id": state.run_id,
-                    "message": f"3MF slicer validation failed: {val_err}",
-                },
-            )
-            self._publish_terminal_failure(state.project, run_id=state.run_id)
-            return _TurnOutcome.DRAWING_NOT_CREATED
-
         # Save profile to .cad-agent/print_profile.json
         current_sha = compute_model_sha256(state.project_dir)
+        # Only the choices are kept; the export route completes them again.
         profile_store = {
             "model_sha256": current_sha,
-            "profile": profile,
+            "profile": {key: profile[key] for key in PROFILE_KEYS},
         }
         profile_path = state.project_dir / ".cad-agent" / "print_profile.json"
         try:
@@ -1740,12 +1748,16 @@ class AgentRunner:
 
         try:
             export_project_model(state.project_dir, "3mf", print_profile=profile)
+            with self._lock:
+                session = self._sessions.get(state.project)
             self.publish(
                 "export_ready",
                 {
                     "project": state.project,
                     "run_id": state.run_id,
                     "format": "3mf",
+                    # Only this tab downloads the file by itself.
+                    "sender": session.sender if session else "",
                 },
             )
         except Exception as exc:  # noqa: BLE001
@@ -1930,21 +1942,15 @@ class AgentRunner:
                 if is_model_mutation(tool_name):
                     if self._tool_call_succeeded(call.get("id", ""), state.messages):
                         state.model_mutated = True
-                        if state.cad_nudge_count < 2:
-                            state.nudged_cad = False
-                        if state.verification_nudge_count < 2:
-                            state.nudged_final_verification = False
                     else:
                         mutation_failed_in_wave = True
-                elif is_cad_build(tool_name):
-                    state.nudged_cad = False
+                elif is_cad_build(tool_name) and not state.stop_event.is_set():
                     # Circuit-breaker for repeated CAD build or verification failures.
                     # Consecutive failure count resets on a clean, verified build,
                     # while per-signature counts persist across the turn to catch
                     # alternating break/revert/break loops.
                     if not state.cad_error and not state.cad_fix_required:
                         state.build_failure_count = 0
-                        state.nudged_final_verification = False
                     else:
                         state.build_failure_count += 1
                         signature = (
@@ -2183,62 +2189,66 @@ class AgentRunner:
                 "message": "Task stopped.",
             },
         )
-        raw_partial_content = getattr(state, "current_content", "") or ""
-        partial_content = extract_reflection_blocks(raw_partial_content).clean_text.strip()
-        partial_reasoning = (getattr(state, "current_reasoning", "") or "").strip()
-
-        if partial_content or partial_reasoning:
-            assistant_message: dict[str, Any] = {
-                "role": "assistant",
-                "content": partial_content or "Task stopped.",
-            }
-            if partial_reasoning:
-                assistant_message["reasoning"] = partial_reasoning
-            ConversationStore.append(state.project_dir, assistant_message)
-            state.messages.append(assistant_message)
+        turn = self._persist_interrupted_turn(
+            state,
+            "Task stopped.",
+            tail_note="Task stopped by the user while the model was responding.",
+        )
+        if turn is None and state.messages and state.messages[-1].get("role") == "user":
+            turn = {"role": "assistant", "content": "Task stopped."}
+            state.messages.append(turn)
+            ConversationStore.append(state.project_dir, turn)
+        if turn is not None:
             self.publish(
                 "agent_stream_end",
                 {
                     "project": state.project,
                     "run_id": state.run_id,
                     "message_id": state.current_message_id,
-                    "message": assistant_message["content"],
-                    "reasoning": partial_reasoning,
+                    "message": "Task stopped." if turn.get("synthetic") else turn["content"],
+                    "reasoning": turn.get("reasoning", ""),
                     "has_tools": False,
                 },
             )
-        else:
-            if _close_dangling_tool_tail(
-                state.project_dir,
-                state.messages,
-                "Task stopped by the user while the model was responding.",
-            ):
-                self.publish(
-                    "agent_stream_end",
-                    {
-                        "project": state.project,
-                        "run_id": state.run_id,
-                        "message_id": state.current_message_id,
-                        "message": "Task stopped.",
-                        "reasoning": "",
-                        "has_tools": False,
-                    },
+
+    def _persist_interrupted_turn(
+        self, state: _RunState, fallback_text: str, *, tail_note: str
+    ) -> dict[str, Any] | None:
+        """Store streamed but unsaved output and leave the transcript in a valid order.
+
+        Returns the assistant turn that was appended, or None when nothing was
+        needed. A turn that only closes tool results is marked ``synthetic``.
+        """
+        text = reasoning = ""
+        if not state.turn_persisted:
+            text = extract_reflection_blocks(state.current_content or "").clean_text.strip()
+            reasoning = (state.current_reasoning or "").strip()
+        self._cancel_open_tool_calls(state)
+        if not (text or reasoning):
+            closed = _close_dangling_tool_tail(state.project_dir, state.messages, tail_note)
+            return state.messages[-1] if closed else None
+        turn: dict[str, Any] = {"role": "assistant", "content": text or fallback_text}
+        if reasoning:
+            turn["reasoning"] = reasoning
+        state.messages.append(turn)
+        ConversationStore.append(state.project_dir, turn)
+        return turn
+
+    def _cancel_open_tool_calls(self, state: _RunState) -> None:
+        """Answer the calls of the last assistant turn that never got a result."""
+        answered: set[str] = set()
+        for message in reversed(state.messages):
+            if message.get("role") == "tool":
+                answered.add(message.get("tool_call_id", ""))
+            elif message.get("role") == "assistant":
+                self._cancel_remaining_tool_calls(
+                    state.project_dir,
+                    message.get("tool_calls") or [],
+                    answered,
+                    state.messages,
+                    reason="The run ended before this tool call finished.",
                 )
-            elif state.messages and state.messages[-1].get("role") == "user":
-                item = {"role": "assistant", "content": "Task stopped."}
-                state.messages.append(item)
-                ConversationStore.append(state.project_dir, item)
-                self.publish(
-                    "agent_stream_end",
-                    {
-                        "project": state.project,
-                        "run_id": state.run_id,
-                        "message_id": state.current_message_id,
-                        "message": item["content"],
-                        "reasoning": "",
-                        "has_tools": False,
-                    },
-                )
+                return
 
     def _handle_unexpected_error(
         self,
@@ -2246,6 +2256,8 @@ class AgentRunner:
         project: str,
         state: _RunState | None,
         stop_event: threading.Event | None = None,
+        *,
+        run_id: str,
     ) -> None:
         """Surface any unhandled exception to the local UI.
 
@@ -2255,7 +2267,6 @@ class AgentRunner:
         trail still lands in the right place, and to the run's
         ``stop_event`` to tell a user stop from a genuine failure.
         """
-        detail = str(error)
         err_type = type(error).__name__
         tb_text = traceback.format_exc()
         traceback.print_exc()
@@ -2264,7 +2275,6 @@ class AgentRunner:
             if state is not None
             else self.settings.workspace_root / project
         )
-        run_id = state.run_id if state is not None else ""
         run_settings = (state.settings if state is not None else None) or self.settings
         # Route through ``debug-errors.jsonl`` so agent-loop faults
         # share the same audit trail as tool errors instead of
@@ -2280,40 +2290,52 @@ class AgentRunner:
             run_id=run_id,
             settings=run_settings,
         )
+        stop_event = state.stop_event if state is not None else stop_event
+        stopped = stop_event is not None and stop_event.is_set()
+        turn = None
+        if state is not None:
+            try:
+                turn = self._persist_interrupted_turn(
+                    state,
+                    "Task stopped." if stopped else "The response was cut off by an error.",
+                    tail_note="The run ended with an error before the model could respond.",
+                )
+            except OSError:
+                # The disk may be what failed; the error still has to reach the page.
+                _LOG.exception("Could not store the interrupted turn of %s.", project)
         current_message_id = (
             state.current_message_id if state is not None else None
         )
         if current_message_id is not None:
+            stored = turn if turn is not None and not turn.get("synthetic") else {}
             stream_end_payload: dict[str, Any] = {
                 "project": project,
+                "run_id": run_id,
                 "message_id": current_message_id,
-                "message": "",
+                "message": stored.get("content", ""),
+                "reasoning": stored.get("reasoning", ""),
             }
-            if run_id:
-                stream_end_payload["run_id"] = run_id
             self.publish("agent_stream_end", stream_end_payload)
-        stop_event = state.stop_event if state is not None else stop_event
-        if stop_event is not None and stop_event.is_set():
+        if stopped:
             stop_payload: dict[str, Any] = {
                 "project": project,
+                "run_id": run_id,
                 "status": "stopped",
                 "message": "Task stopped.",
             }
-            if run_id:
-                stop_payload["run_id"] = run_id
             self.publish("agent_status", stop_payload)
             return
+        # The page offers Retry only for errors that carry a run_id.
         err_payload: dict[str, Any] = {
             "project": project,
+            "run_id": run_id,
             "error_type": err_type,
             "message": self._user_error_message(
-                detail,
-                err_type,
+                error,
                 provider=run_settings.llm_provider,
+                ollama_base_url=run_settings.ollama_base_url,
             ),
         }
-        if run_id:
-            err_payload["run_id"] = run_id
         self.publish("agent_error", err_payload)
         self._publish_terminal_failure(project, run_id=run_id)
 
@@ -2388,6 +2410,8 @@ class AgentRunner:
         # cleanup is incidental — a partial removal here must not mask
         # the agent's terminal state.
         self._discard_run_directory(project, run_id)
+        if state is not None:
+            state.client.close()
 
     # ------------------------------------------------------------------ context
 
@@ -2581,6 +2605,7 @@ class AgentRunner:
         *,
         is_retry: bool = False,
         settings: Settings | None = None,
+        message_id: str = "",
     ) -> list[dict]:
         eff_settings = settings or self.settings
         history = self._load_history(project_dir)
@@ -2593,14 +2618,13 @@ class AgentRunner:
         )
         skip_model_check = message.startswith(THREE_MF_COMMAND_MARKER)
         if not is_retry:
-            user_message: dict[str, object] = {"role": "user", "content": message}
+            user_message: dict[str, object] = {"role": "user", "id": message_id, "content": message}
             if image_paths:
-                user_message = {
-                    "role": "user",
-                    "content": [{"type": "text", "text": message}]
-                    + [as_chat_image(path) for path in image_paths],
-                }
-            if not history or history[-1] != user_message:
+                user_message["content"] = [{"type": "text", "text": message}] + [
+                    as_chat_image(path) for path in image_paths
+                ]
+            # ``answer()`` has already stored its own turn under this ID.
+            if not history or history[-1].get("id") != message_id:
                 if had_prior_history:
                     delta_note = self._consume_turn_deltas(
                         project_dir,
@@ -2709,53 +2733,13 @@ class AgentRunner:
         # explicit system-message cache breakpoint remain reusable.
         return {"role": "user", "content": content}
 
-    @classmethod
-    def _initial_model_existed(
-        cls, project_dir: Path, history: list[dict] | None = None
-    ) -> bool:
-        """Determine whether model.scad existed at the start of this conversation."""
-        existed, _ = cls._initial_model_state(project_dir, history)
-        return existed
-
-    @classmethod
-    def _initial_model_state(
-        cls,
-        project_dir: Path,
-        history: list[dict] | None = None,
-        *,
-        is_retry: bool = False,
-        persist: bool = True,
-    ) -> tuple[bool, str]:
-        """Determine whether model.scad existed and its content at the start of this conversation."""
-        existed, content, _ = cls._initial_conversation_state(
-            project_dir,
-            history,
-            is_retry=is_retry,
-            persist=persist,
-            senses_workspace_root=None,
-        )
-        return existed, content
-
-    @classmethod
-    def _initial_conversation_state(
-        cls,
-        project_dir: Path,
-        history: list[dict] | None = None,
-        *,
-        is_retry: bool = False,
-        persist: bool = True,
-        senses_workspace_root: Path | None = None,
-    ) -> tuple[bool, str, str]:
-        """Determine frozen initial model state + learned lessons for this conversation."""
-        existed, content, learned_lessons, _ = cls._initial_conversation_state_with_prefs(
-            project_dir,
-            history,
-            is_retry=is_retry,
-            persist=persist,
-            senses_workspace_root=senses_workspace_root,
-            current_prefs=None,
-        )
-        return existed, content, learned_lessons
+    @staticmethod
+    def _snapshot_source(project_dir: Path, persist: bool) -> str:
+        """Read model.scad for the initial state. A stored snapshot must hold the
+        real text; an estimate (``persist=False``) may be approximate."""
+        if persist:
+            return read_model_source(project_dir)
+        return (project_dir / MODEL_FILENAME).read_text("utf-8", errors="replace")
 
     @classmethod
     def _initial_conversation_state_with_prefs(
@@ -2810,7 +2794,7 @@ class AgentRunner:
                         model_file = project_dir / MODEL_FILENAME
                         real_exists = model_file.is_file()
                         current_content = (
-                            model_file.read_text("utf-8", errors="replace")
+                            cls._snapshot_source(project_dir, persist)
                             if (real_exists and model_file.stat().st_size <= 100_000)
                             else ""
                         )
@@ -2908,7 +2892,7 @@ class AgentRunner:
         if existed and not has_mutation and model_file.is_file():
             try:
                 if model_file.stat().st_size <= 100_000:
-                    content = model_file.read_text("utf-8", errors="replace")
+                    content = cls._snapshot_source(project_dir, persist)
             except OSError:
                 pass
 
@@ -3143,135 +3127,102 @@ class AgentRunner:
         )
 
     @staticmethod
-    def _user_error_message(detail: str, err_type: str, *, provider: str = "openrouter") -> str:
-        """Map technical error messages to user-friendly messages."""
-        lower = detail.lower()
-        provider_name = provider_label(provider)
-        if provider == "openai":
-            key_url = "https://platform.openai.com/api-keys"
-        elif provider in ("gemini", "google"):
-            key_url = "https://aistudio.google.com/apikey"
-        elif provider in ("mimo", "xiaomi", "xiaomi_mimo", "xiaomi-mimo", "xiaomi mimo"):
-            key_url = "https://platform.xiaomimimo.com"
-        else:
-            key_url = "https://openrouter.ai/keys"
-
-        # Cancellation takes priority: \"cancelled" / "stop" substrings
-        # are common in unrelated error messages, so check ``err_type``
-        # first and only fall back to the substring match for callers
-        # that did not pass the type.
-        if err_type == "RequestCancelled" or "task was cancelled" in lower:
+    def _user_error_message(
+        error: BaseException, *, provider: str = "openrouter", ollama_base_url: str = ""
+    ) -> str:
+        """Turn an exception into the text of the error card. Decides by type:
+        numbers and words inside a provider message are not reliable."""
+        if isinstance(error, RequestCancelled):
             return "Task was cancelled."
-        if (
-            err_type == "UpstreamModerationError"
-            or "blocked the response via content filter" in lower
-            or "canned moderation refusal" in lower
-        ):
+        # With a fallback, the provider that failed is not always the configured one.
+        label = getattr(error, "provider_label", "") or provider_label(provider)
+        if label != provider_label(provider):
+            # A client may add to the name, as in "Google Cloud Vertex AI (gcloud)".
+            provider = next((p.slug for p in PROVIDERS if label.startswith(p.label)), provider)
+        if isinstance(error, UpstreamModerationError):
             return (
-                f"{provider_name} content filter flagged the response (likely false-positive on mechanical CAD terminology). "
+                f"{label} content filter flagged the response (likely false-positive on mechanical CAD terminology). "
                 "Retry the request or switch to a different model."
             )
-        if (
-            err_type == "CompletionTruncatedError"
-            or "completion was truncated" in lower
-            or "finish_reason='length'" in lower
-            or "finish_reason='max_tokens'" in lower
-        ):
+        if isinstance(error, CompletionTruncatedError):
             return (
-                f"{provider_name} model output was truncated by token limits before completing tools. "
+                f"{label} model output was truncated by token limits before completing tools. "
                 "Consider reducing 'reasoning_effort' (e.g. to 'medium' or 'low') or setting "
                 "'reasoning_max_tokens' in config.yaml."
             )
-        if "401" in detail or "unauthorized" in lower or "invalid api key" in lower:
-            if provider == "ollama":
-                return "Authentication failed for Ollama. Check your OLLAMA_API_KEY environment variable."
-            if provider in ("vertex", "gcloud"):
-                return "Google Cloud authentication failed. Run 'gcloud auth login' in your terminal."
-            return f"Invalid {provider_name} API key. Check your key at {key_url}."
+        if isinstance(error, LLMHTTPError):
+            return AgentRunner._http_error_message(error, label, provider)
+        if isinstance(error, SandboxUnavailableError):
+            return "CAD sandbox failed. Ensure bubblewrap and libseccomp2 are installed (sudo apt install bubblewrap libseccomp2)."
+        cause = error.__cause__
+        for item in (error, cause):
+            if isinstance(item, (httpx.TimeoutException, TimeoutError)):
+                if provider == "ollama":
+                    return "Connection to Ollama server timed out. Check if Ollama is responsive."
+                return f"{label} did not answer in time. Check your internet connection and try again."
+            if isinstance(item, httpx.ConnectError) and provider == "ollama":
+                return (
+                    f"Could not connect to Ollama server at {ollama_base_url}. "
+                    "Ensure Ollama is running (`ollama serve`)."
+                )
+            if isinstance(item, (ssl.SSLError, httpx.TransportError, ConnectionError, socket.gaierror)):
+                return f"Network error while talking to {label} ({item}). Please retry."
+        detail = str(error)
+        if isinstance(error, PermissionError):
+            return f"Workspace permission error: {detail}"
+        lower = detail.lower()
         if provider in ("vertex", "gcloud") and "project" in lower and ("not configured" in lower or "not found" in lower):
             return (
                 f"Google Cloud project error: {detail}. "
                 "Set 'vertex.project_id' in config.yaml or run 'gcloud config set project <PROJECT_ID>'."
             )
-        if "429" in detail or "rate limit" in lower:
-            return f"{provider_name} rate limit reached. Wait a moment and try again."
-        if provider == "ollama":
-            if (
-                "connection refused" in lower
-                or "failed to establish a new connection" in lower
-                or "could not connect" in lower
-                or "max retries exceeded" in lower
-            ):
+        return detail or type(error).__name__
+
+    @staticmethod
+    def _http_error_message(error: LLMHTTPError, label: str, provider: str) -> str:
+        status = error.status_code
+        body = error.detail
+        wait = ""
+        if error.retry_after:
+            seconds = error.retry_after
+            if seconds >= 3600:
+                hours = round(seconds / 3600, 1)
+                wait = "1 hour" if hours == 1 else f"{hours:g} hours"
+            elif seconds >= 120:
+                wait = f"about {seconds / 60:.0f} minutes"
+            else:
+                wait = f"{seconds:.0f} seconds"
+        # Not 403: its text names the actual reason (region, credit limit, permission).
+        if status == 401:
+            if provider == "ollama":
+                return "Authentication failed for Ollama. Check your OLLAMA_API_KEY environment variable."
+            if provider in ("vertex", "gcloud"):
+                return f"Google Cloud authentication failed. Run 'gcloud auth login' in your terminal. ({body})"
+            found = find_provider(provider)
+            key_url = found.key_url if found else find_provider("openrouter").key_url
+            return f"Invalid {label} API key. Check your key at {key_url}."
+        if status == 429:
+            return f"{label} rate limit reached. " + (
+                f"Try again in {wait}." if wait else "Wait a moment and try again."
+            )
+        lower = body.lower()
+        unknown_model = "model" in lower and any(
+            marker in lower for marker in ("not found", "not available", "is invalid", "invalid model", "does not exist")
+        )
+        if status == 404 or unknown_model:
+            if provider == "ollama":
                 return (
-                    "Could not connect to Ollama server at http://localhost:11434. "
-                    "Ensure Ollama is running (`ollama serve`)."
-                )
-            if "not found" in lower and ("model" in lower or "try pulling" in lower):
-                return (
-                    f"Ollama model not found: {detail}. "
+                    f"Ollama model not found: {body}. "
                     "Make sure the model is pulled (`ollama pull <model>`) or use `./setup_ollama.sh`."
                 )
-        if (
-            "model not found" in lower
-            or "model not available" in lower
-            or "model is invalid" in lower
-            or "invalid model" in lower
-        ):
-            return f"The configured model is not available: {detail}"
-        if (
-            "bubblewrap" in lower
-            or "bwrap" in lower
-            or "sandbox" in lower
-            or "seccomp" in lower
-        ):
-            return "CAD sandbox failed. Ensure bubblewrap and libseccomp2 are installed (sudo apt install bubblewrap libseccomp2)."
-        if (
-            "ssl" in lower
-            or "decryption_failed" in lower
-            or "bad record mac" in lower
-            or "handshake" in lower
-            or "tlsv" in lower
-        ):
-            return (
-                f"Network SSL/TLS connection error with {provider_name} ({detail}). "
-                "This is usually a transient network, router, or proxy interruption. Please retry."
+            return f"The configured model is not available ({label} {status}): {body}"
+        suffix = f" Try again in {wait}." if wait else ""
+        if status == 400 and provider == "openai" and "/v1/responses" in error.body:
+            suffix = (
+                "\n\nThis model accepts tools only through OpenAI's Responses API, which this app does not "
+                "support. Use the model through OpenRouter, or choose `gpt-6-luna` with `reasoning_effort: none`."
             )
-        if (
-            "openrouter" in lower
-            or "openai" in lower
-            or "ollama" in lower
-            or "gemini" in lower
-            or "google" in lower
-            or "vertex" in lower
-            or "gcloud" in lower
-            or "mimo" in lower
-            or "xiaomi" in lower
-            or provider in (
-                "openrouter",
-                "openai",
-                "ollama",
-                "gemini",
-                "google",
-                "vertex",
-                "gcloud",
-                "mimo",
-                "xiaomi",
-                "xiaomi_mimo",
-                "xiaomi-mimo",
-                "xiaomi mimo",
-            )
-        ) and (
-            "timeout" in lower or "timed out" in lower or "connection" in lower
-        ):
-            if provider == "ollama":
-                return "Connection to Ollama server timed out. Check if Ollama is responsive."
-            return f"Connection to {provider_name} timed out. Check your internet connection."
-        if "timeout" in lower or "timed out" in lower:
-            return "CAD code execution timed out. Try simplifying the design or increasing the timeout."
-        if "permission" in lower or "access denied" in lower or "not writable" in lower:
-            return f"Workspace permission error: {detail}"
-
-        return detail
+        return f"{label} {status}: {body}{suffix}"
 
     # ------------------------------------------------------------------ preview tracking
 
@@ -3481,20 +3432,6 @@ class AgentRunner:
             if isinstance(parsed, list):
                 return ", ".join(str(v) for v in parsed)
         return answer
-
-    @staticmethod
-    def _log(project_dir: Path, role: str, content: object) -> None:
-        item = {
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "role": role,
-            "content": content,
-        }
-        # Route through ``ConversationStore.append`` so the canonical write
-        # path holds ``project_history_lock`` and updates the cache. The
-        # previous direct ``open(..., "a")`` shortcut interleaved bytes with
-        # concurrent canonical writes and left the in-memory cache stale,
-        # which then dropped the question-log line on the next history load.
-        ConversationStore.append(project_dir, item)
 
 
 def _close_dangling_tool_tail(

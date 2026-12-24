@@ -7,7 +7,7 @@ The HTTP route surface lives in :mod:`routes` as five Flask blueprints
 (projects / agent / render / review / revisions). ``create_app`` is a
 pure orchestrator: it wires configuration, mounts the blueprints,
 attaches the global ``before_request`` (cross-origin guard) /
-``after_request`` (security headers) / error-handler hooks, and
+``after_request`` (security and cache headers) / error-handler hooks, and
 returns the assembled :class:`flask.Flask` instance. No route
 definitions live here — that lets each blueprint be unit-tested at
 ``Blueprint`` granularity without standing up the entire application
@@ -15,6 +15,7 @@ container.
 """
 from __future__ import annotations
 
+import ipaddress
 import queue
 import threading
 from dataclasses import dataclass
@@ -29,7 +30,7 @@ from agent.conversation import ConversationStore
 from agent.core import AgentRunner
 from agent.io import utc_now_iso
 from agent.locks import KeyedRLockRegistry
-from agent.settings import Settings, load_settings
+from agent.settings import Settings, bare_hostname, load_settings
 from agent.tools.process_runner import set_global_max_parallel_builds
 
 # Re-export the project name pattern, blueprint registry, and the SSE
@@ -48,10 +49,8 @@ from routes import (  # noqa: F401  (re-export)
     revisions_bp,
 )
 
-# Cross-origin bind classification. The ``before_request`` guard (still
-# defined inline here because it must run before any blueprint route)
-# needs these sets to decide which mutation requests require an
-# explicit ``Origin`` header.
+# Host name classification for the ``before_request`` guard (defined inline
+# here because it must run before any blueprint route).
 _WILDCARD_BINDS = frozenset({"0.0.0.0", "::", ""})
 _LOCAL_BINDS = frozenset({"localhost", "127.0.0.1", "::1"})
 _ALLOWED_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -61,7 +60,6 @@ _GLOBAL_SSE_EVENTS = frozenset({
     "project_created",
     "project_deleted",
     "project_renamed",
-    "settings_updated",
     "stream_reset",
 })
 
@@ -168,29 +166,6 @@ class EventBus:
             self._subscribers = [s for s in self._subscribers if s.queue is not subscriber]
 
 
-def _hostname(header_value: str) -> str:
-    """Extract the bare hostname from a Host or Origin header."""
-    if not header_value:
-        return ""
-    # Strip scheme for Origin headers.
-    value = header_value.split("://")[-1]
-    # Strip path.
-    value = value.split("/")[0]
-    # Handle IPv6 brackets: [::1]:5000 -> ::1
-    if "[" in value and "]" in value:
-        return value.split("[")[1].split("]")[0]
-    # Multiple colons indicate a bare IPv6 address without brackets
-    if value.count(":") > 1:
-        return value
-    return value.split(":")[0]
-
-
-def _active_api_key_env(settings: Settings) -> str:
-    """Resolve the env var name that carries the active provider's API key."""
-    from agent.llm_base import api_key_env
-    return api_key_env(settings.llm_provider)
-
-
 def create_app(settings: Settings | None = None) -> Flask:
     """Build and return a fully wired :class:`flask.Flask` instance.
 
@@ -212,7 +187,6 @@ def create_app(settings: Settings | None = None) -> Flask:
     app.config["EVENT_BUS"] = bus
     app.config["AGENT_RUNNER"] = AgentRunner(settings, bus.publish)
     app.config["PROJECT_LOCKS_REGISTRY"] = KeyedRLockRegistry()
-    app.config["IDEMPOTENCY_CACHE"]: dict[str, float] = {}
 
     # Mount route blueprints. The order is cosmetic (Flask dispatches by
     # URL pattern, not registration order) but groups the lifecycle
@@ -225,7 +199,7 @@ def create_app(settings: Settings | None = None) -> Flask:
     app.register_blueprint(revisions_bp)
 
     @app.after_request
-    def add_security_headers(response):
+    def add_default_headers(response):
         response.headers.setdefault(
             "Content-Security-Policy",
             "default-src 'self'; "
@@ -238,35 +212,54 @@ def create_app(settings: Settings | None = None) -> Flask:
             "frame-ancestors 'none'; "
             "form-action 'self'",
         )
+        if response.is_json:
+            # A page reopened with "Back" would otherwise show old answers without asking.
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
+
+    bind_host = bare_hostname(settings.host)
+
+    def host_allowed(name: str) -> bool:
+        """Loopback, listed and bound names; with a wildcard bind also private network addresses."""
+        if name in _LOCAL_BINDS or name in settings.server_allowed_hosts:
+            return True
+        if settings.host not in _WILDCARD_BINDS:
+            return name == bind_host
+        try:
+            return not ipaddress.ip_address(name).is_global
+        except ValueError:
+            return False  # a host name that is not listed
 
     @app.before_request
     def validate_origin():
-        """Reject cross-origin mutation requests when bound to localhost.
+        """Reject foreign host names and cross-origin changes.
 
-        Safe methods (GET/HEAD/OPTIONS) are always allowed. For state-changing
-        methods the Origin / Host headers must match the configured bind
-        address so a malicious page on another origin cannot drive the local
-        service. When the bind address is a wildcard (0.0.0.0, ::) the check
-        falls back to a same-origin comparison between the Host and Origin
-        headers, and the Host must resolve to a loopback address.
+        Every request must name an allowed host, so that a website cannot read
+        the projects through DNS rebinding. State-changing requests must also
+        come from that host or from another allowed one. Browsers always send
+        ``Host``; a request without it (a script) is accepted.
 
-        Form-encoded POSTs (application/x-www-form-urlencoded or
-        multipart/form-data) whose Host header does not resolve to a loopback
-        address are explicitly required to carry an Origin header. Browsers
-        do not send Origin on simple form POSTs to a localhost target, so the
-        absence of Origin on a form POST whose Host is non-local is treated
-        as a forgery attempt. JSON POSTs from the bundled client include
-        Origin and remain allowed.
+        Simple form POSTs from another site may arrive without ``Origin``, so
+        without it they are accepted on loopback names only.
         """
+        host = request.headers.get("Host", "")
+        host_name = bare_hostname(host)
+        if host and not host_allowed(host_name):
+            message = (
+                f"Host name '{host_name}' is not allowed. "
+                "Add it to server.allowed_hosts in config.yaml."
+            )
+            return jsonify({"error": message}), 403
         if request.method in _ALLOWED_METHODS:
             return None
-        origin = request.headers.get("Origin", "")
-        host = request.headers.get("Host", "")
-        if not origin and not host:
-            return None  # No headers to check (e.g., direct curl).
-        host_name = _hostname(host)
-        origin_name = _hostname(origin)
+
+        origin = request.headers.get("Origin")
+        if origin is not None:
+            origin_name = bare_hostname(origin)
+            same = origin_name == host_name
+            if origin == "null" or not (same or (host_allowed(origin_name) and host_allowed(host_name))):
+                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
+            return None
 
         content_type = (request.content_type or "").split(";", 1)[0].strip().lower()
         is_form_post = request.method == "POST" and content_type in {
@@ -274,38 +267,8 @@ def create_app(settings: Settings | None = None) -> Flask:
             "multipart/form-data",
             "text/plain",
         }
-
-        bind_host = settings.host
-        if bind_host in _WILDCARD_BINDS:
-            # Wildcard bind — must be same-origin on loopback.
-            if origin and host and origin_name and origin_name != host_name:
-                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
-            if host_name not in _LOCAL_BINDS:
-                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
-            if origin_name and origin_name not in _LOCAL_BINDS:
-                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
-            # Block form POSTs whose Host does not resolve to a loopback
-            # address. Browsers do not send Origin on simple form POSTs;
-            # when the Host is loopback the request is unambiguously
-            # same-origin and is allowed, including curl-style requests
-            # that omit Origin.
-            if is_form_post and host_name not in _LOCAL_BINDS:
-                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
-        else:
-            allowed = {bind_host, "localhost", "127.0.0.1", "::1"}
-            if host_name and host_name not in allowed:
-                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
-            if origin_name and origin_name not in allowed:
-                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
-            # Block form POSTs without an Origin header when the Host is not
-            # local. Browsers do not send Origin on simple form POSTs so a
-            # malicious page on another origin could otherwise drive the
-            # local service; we require an Origin header for form-encoded
-            # mutating requests whose Host does not already establish
-            # same-origin. The Flask test client opt-in is handled by
-            # sending an Origin header.
-            if is_form_post and not origin and host_name not in _LOCAL_BINDS:
-                return jsonify({"error": "Cross-origin requests are not allowed."}), 403
+        if is_form_post and host_name and host_name not in _LOCAL_BINDS:
+            return jsonify({"error": "Cross-origin requests are not allowed."}), 403
         return None
 
     @app.errorhandler(RequestEntityTooLarge)
